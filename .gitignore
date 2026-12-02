@@ -6,6 +6,7 @@ __pycache__/
 .flair/
 dist/
 build/
+.agents/
 
 
 # Python
