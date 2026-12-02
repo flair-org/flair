@@ -61,9 +61,10 @@ def test_scenario_b_branching_collab(
         res_init = cli_runner.invoke(app, ["init", "--name", "branch-collab-repo", "--framework", "PyTorch", "--skip-base-model"])
         assert res_init.exit_code == 0
 
-        # Baseline commit on main
+        # Stage mandatory base model and create baseline commit on main
         model_a = actor_a["cwd"] / "model.pt"
         dummy_pytorch_model(model_a)
+        assert cli_runner.invoke(app, ["basemodel", "add", "model.pt"]).exit_code == 0
         assert cli_runner.invoke(app, ["add"]).exit_code == 0
         assert cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"]).exit_code == 0
         assert cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"]).exit_code == 0

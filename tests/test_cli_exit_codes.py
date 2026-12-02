@@ -109,24 +109,24 @@ def test_exit_code_2_on_unauthorized_basemodel_upload(
 
     flair_dir = actor_b["cwd"] / ".flair"
     flair_dir.mkdir(parents=True, exist_ok=True)
-    (flair_dir / "repo.json").write_text('{"hash": "r-hash", "repoHash": "r-hash"}')
+    (flair_dir / "repo.json").write_text(
+        json.dumps(
+            {
+                "hash": "r-hash",
+                "repoHash": "r-hash",
+                "ownerAddress": multi_actor_env["actor_a"]["wallet"],
+                "adminIds": [],
+                "remote": "origin",
+            }
+        )
+    )
 
     base_model_path = actor_b["cwd"] / "base_model.pt"
     dummy_pytorch_model(base_model_path)
 
-    # Actor A owns repo, Actor B is not admin
-    mock_repo = {
-        "id": "r-id",
-        "hash": "r-hash",
-        "ownerAddress": multi_actor_env["actor_a"]["wallet"],
-        "adminIds": [],
-    }
-
-    with patch("flair_cli.cli.basemodel.api_client.get_repo_by_hash", return_value=mock_repo), \
-         patch("flair_cli.cli.basemodel._check_base_model_exists", return_value=(False, None)):
-        res = cli_runner.invoke(app, ["basemodel", "add", "base_model.pt", "--force"])
-        assert res.exit_code == 2
-        assert "Permission denied" in res.output
+    res = cli_runner.invoke(app, ["basemodel", "add", "base_model.pt", "--force"])
+    assert res.exit_code == 2
+    assert "Permission denied" in res.output
 
 
 def test_exit_code_2_on_unauthorized_merge_commit_push(

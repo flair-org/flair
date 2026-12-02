@@ -136,7 +136,81 @@ class MockFederatedBackend:
     def handle_post(self, url, *args, **kwargs):
         resp = MagicMock()
         resp.status_code = 200
-        if "commit/create/initiate" in str(url):
+        url_str = str(url)
+        if "push/manifest" in url_str:
+            json_body = kwargs.get("json", {})
+            commits_in_manifest = json_body.get("commits", [])
+            bm_req = json_body.get("baseModel")
+            missing = []
+            existing = {}
+            for c in commits_in_manifest:
+                lch = c.get("localCommitHash")
+                if lch in self.commits or any(v.get("localCommitHash") == lch for v in self.commits.values() if isinstance(v, dict)):
+                    existing[lch] = lch
+                else:
+                    missing.append({
+                        "localCommitHash": lch,
+                        "needsParams": True,
+                        "needsZkp": c.get("commitType") != "CHECKPOINT",
+                        "sessionId": f"mock-session-{lch}",
+                        "initiateToken": make_mock_jwt({"jti": f"mock-jti-{lch}", "sub": "test-user"}),
+                        "zkmlToken": "mock-zkml-token-555"
+                    })
+            data = {
+                "pushSessionId": "mock-push-sess-ma",
+                "status": "UP_TO_DATE" if not missing else "NEGOTIATED",
+                "branchHash": self.branches["main"]["branchHash"],
+                "upToDate": not missing,
+                "existingCommitHashMap": existing,
+                "missingCommits": missing,
+            }
+            if bm_req:
+                data["baseModel"] = {
+                    "needsUpload": True,
+                    "uploadToken": "mock-bm-upload-tok",
+                    "receiptToken": None,
+                    "cid": None,
+                    "fileExtension": bm_req.get("fileExtension", ".pt"),
+                    "url": None,
+                }
+            resp.json.return_value = {"data": data}
+        elif "push/basemodel-upload" in url_str:
+            resp.json.return_value = {
+                "data": {
+                    "baseModelReceiptToken": "mock-bm-receipt-ma",
+                    "cid": "QmMockBaseModelCID123",
+                    "fileExtension": ".pt",
+                    "url": "https://mock-storage.flair/base/base_model.pt",
+                }
+            }
+        elif "push/finalize" in url_str:
+            json_body = kwargs.get("json", {})
+            envelopes = json_body.get("commits", [])
+            hash_map = {}
+            for env in envelopes:
+                lch = env.get("localCommitHash")
+                commit_hash = f"commit-hash-author-{len(self.commits) + 1}"
+                self.commits[commit_hash] = {**env, "commitHash": commit_hash, "localCommitHash": lch}
+                self.branches["main"]["commits"].append(commit_hash)
+                hash_map[lch] = commit_hash
+            if json_body.get("baseModelReceiptToken"):
+                self.base_model_cid = "QmMockBaseModelCID123"
+                self.base_model_url = "https://mock-storage.flair/base/base_model.pt"
+            latest_hash = list(hash_map.values())[-1] if hash_map else "commit-head"
+            resp.json.return_value = {
+                "data": {
+                    "success": True,
+                    "branchHead": latest_hash,
+                    "commitHashMap": hash_map,
+                    "baseModel": (
+                        {"cid": self.base_model_cid, "fileExtension": ".pt", "url": self.base_model_url}
+                        if json_body.get("baseModelReceiptToken")
+                        else None
+                    ),
+                    "verificationStatus": "PENDING",
+                }
+            }
+        elif "commit/create/initiate" in url_str:
             resp.json.return_value = {
                 "sessionId": "mock-session-123",
                 "initiateToken": make_mock_jwt({"jti": "mock-jti-nonce-987", "sub": "test-user"})
@@ -230,14 +304,14 @@ def test_full_multi_actor_federated_lifecycle(
         assert (actor_a["cwd"] / ".flair").exists()
 
         # =====================================================================
-        # 2. ACTOR A: Create and upload immutable base model
+        # 2. ACTOR A: Stage immutable base model locally (uploaded on first push)
         # =====================================================================
         base_model_path = actor_a["cwd"] / "base_model.pt"
         dummy_pytorch_model(base_model_path)
 
         result_base = cli_runner.invoke(app, ["basemodel", "add", "base_model.pt", "--force"])
         assert result_base.exit_code == 0, f"Actor A base model add failed: {result_base.output}"
-        assert backend.base_model_cid is not None
+        assert backend.base_model_cid is None  # Deferred to first push
 
         # =====================================================================
         # 3. ACTOR A: Local training & 5-step commit creation
@@ -261,9 +335,10 @@ def test_full_multi_actor_federated_lifecycle(
         res_commit_a = cli_runner.invoke(app, ["commit", "-m", "Initial base checkpoint from Actor A"])
         assert res_commit_a.exit_code == 0, f"Actor A commit failed: {res_commit_a.output}"
 
-        # Step 5: flair push to main
+        # Step 5: flair push to main (uploads base model + first commit atomically)
         res_push_a = cli_runner.invoke(app, ["push"])
         assert res_push_a.exit_code == 0, f"Actor A push failed: {res_push_a.output}"
+        assert backend.base_model_cid is not None
         assert len(backend.branches["main"]["commits"]) == 1
 
         # =====================================================================

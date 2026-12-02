@@ -304,45 +304,51 @@ Removing a remote only removes the remote name from `.flair/repo.json`; it does 
 
 ## Base model Commands
 
-### Upload base model manually
+Base models follow Flair's **local-first staging** model ([ADR 0006](docs/adr/0006-local-first-base-model-staging-and-push-handshake.md)):
+
+- **100% Offline Staging**: `flair basemodel add <file>` copies the file into `.flair/.basemodel/` and writes staging metadata (`status: "STAGED"`) to `.flair/basemodel.json` without any backend network calls.
+- **Mandatory on First Commit**: Every commit in a repository is built on top of the founding Base Model, so the first commit pushed to an empty repository **mandatorily requires** a Base Model (unless the remote repository already has `baseModelHash` set).
+- **Admin-Only & First-Commit-Only**: Only a repository Owner or Admin can upload a Base Model, and **only** during the repository's first (genesis) push. Once any commit exists on the backend, no subsequent commit or branch can upload a Base Model.
+- **Mutable While Unpushed, Immutable Once Pushed**: Before the first push you can replace (`--force`) or unstage (`flair basemodel delete`) the staged base model locally. Once finalized via `flair push`, the Base Model is permanently immutable and the temporary copy in `.flair/.basemodel/` is automatically cleaned up.
+
+### Stage base model locally (100% offline)
 
 ```bash
 flair basemodel add model.pt
-## Uploading model.pt (42.0 MB)...
-## ✓ Base model uploaded
+## ✓ Base model staged locally for first push!
+##   File: model.pt (42000.00 KB)
+##   SHA-256: 84a50bbd5cae711d...
+##   Status: STAGED (will be uploaded atomically on 'flair push')
 ```
 
-### Replace existing base model (admin command)
+### Replace an unpushed staged base model
 
 ```bash
-flair basemodel add new_model.h5
-## ⚠ Base model already exists
-## Do you want to replace it? [y/N]: y
-## Uploading new_model.h5 (55.3 MB)...
-## ✓ Base model replaced
+flair basemodel add new_model.h5 --force
+## ✓ Base model staged locally for first push!
+##   File: new_model.h5 (55300.00 KB)
+##   SHA-256: 91c34fe12a8b09d4...
+##   Status: STAGED (will be uploaded atomically on 'flair push')
 ```
 
-### Force upload without prompts
-
-```bash
-flair basemodel add model.keras --force
-## Uploading model.keras (120.7 MB)...
-## ✓ Base model uploaded (forced)
-```
-
-### Check if base model exists
+### Check base model status (local & remote)
 
 ```bash
 flair basemodel check
-## Base model exists: true
-## Name: base_model.pt
-## Size: 42.0 MB
+## ✓ Base model staged locally (pending first push)
+##   File: model.pt (42000.00 KB)
+##   SHA-256: 84a50bbd5cae711d...
 ```
 
-### Delete base model (admin command)
+### Unstage local or delete remote base model
 
 ```bash
-flair basemodel delete
+# If locally staged (unpushed): unstages offline without hitting the backend
+flair basemodel delete -y
+## ✓ Unstaged local base model 'model.pt'.
+
+# If already pushed remotely (admin command): deletes from remote
+flair basemodel delete -y
 ## ✓ Base model deleted
 ```
 
@@ -712,19 +718,22 @@ The `flair push` command synchronizes local commits with the remote FlairHub rep
                ▼
   Phase 2: Push Manifest Handshake Negotiation
            (POST /api/repo/hash/{repoHash}/push/manifest)
-           - Submits local commit list + target branch
-           - Receives missingCommits checklist + upload session tokens
+           - Submits local commit list + target branch + optional staged baseModel descriptor
+           - Validates Admin RBAC, empty-repo genesis rules, and mandatory base model upfront
+           - Receives missingCommits checklist + upload session tokens (+ baseModel upload/receipt token)
                │
                ▼
   Phase 3: Serial Upload of Missing Artifacts
            - Reads binary payloads into memory buffers and closes file handles immediately
+           - Uploads staged Base Model via POST /push/basemodel-upload (if needsUpload == true)
            - Uploads ZKP proofs (if missing) and parameter tensors (if missing)
                │
                ▼
   Phase 4: Batch Finalization & Commit Hash Reconciliation
            (POST /api/repo/hash/{repoHash}/push/finalize)
-           - Receives commitHashMap: { [uuid]: sha256 }
-           - Executes journaled directory rename & updates .flair/HEAD
+           - Sends signed commit envelopes + optional baseModelReceiptToken
+           - Backend binds Repository.baseModelHash + first commit(s) atomically
+           - Marks .flair/basemodel.json PUSHED, cleans up .flair/.basemodel/, and reconciles SHA-256 DAG
 ```
 
 ### Key Architectural Behaviors:
@@ -1429,7 +1438,10 @@ local merge creation, and pushing the merged result:
 # 1. Initialize repository 100% offline (no login or internet required)
 flair init --name my-model --description "My ML model repo" --framework PyTorch
 
-# 2. Create local commits, extract parameters, stage metrics, and generate ZKP (all offline)
+# 2. Stage the founding Base Model locally (mandatory for the first commit; 100% offline)
+flair basemodel add model.pt
+
+# 3. Create local commits, extract parameters, stage metrics, and generate ZKP (all offline)
 flair add
 flair params create --model model.pt --classes cat,dog,bird
 flair metrics set --epoch 1 --accuracy 0.91
@@ -1508,6 +1520,8 @@ The CLI enforces a strict sequential workflow to prevent incomplete commits:
 
 4. **Pushing (`flair push`):**
    - Requires both params and ZKP to be complete
+   - First commit of an empty repository mandatorily requires a staged (or existing remote) Base Model (`flair basemodel add <file>`)
+   - Only repository Owners/Admins may upload a Base Model, and only on the first push of an empty repository
    - Error: "Commit incomplete. Run 'flair params create' and/or 'flair zkp create'."
 
 5. **Architecture-aware delta safety (`flair commit`):**

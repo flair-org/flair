@@ -319,7 +319,7 @@ def finalize(
         # Determine commit type: CHECKPOINT for genesis or when architecture changes.
         framework = commit_data.get("architecture", "pytorch").lower()
         head_info = _get_head_info()
-        previous_commit_hash = head_info.get("previousCommit") if head_info else "_GENESIS_COMMIT_"
+        previous_commit_hash = (head_info.get("previousCommit") if head_info else None) or "_GENESIS_COMMIT_"
 
         current_architecture_hash = commit_data.get("architectureHash")
         previous_architecture_hash = commit_data.get("previousArchitectureHash")
@@ -520,6 +520,20 @@ def finalize(
         commit_file = commit_dir / "commit.json"
         with open(commit_file, 'w') as f:
             json.dump(commit_data, f, indent=2)
+
+        # Advance local HEAD pointer to this finalized commit so subsequent offline commits chain cleanly
+        head_file = flair_dir / "HEAD"
+        if head_file.exists():
+            try:
+                with open(head_file, "r", encoding="utf-8") as hf:
+                    updated_head = json.load(hf)
+                if isinstance(updated_head, dict):
+                    updated_head["latestCommitHash"] = commit_hash
+                    updated_head["previousCommit"] = commit_hash
+                    with open(head_file, "w", encoding="utf-8") as hf:
+                        json.dump(updated_head, hf, indent=2)
+            except Exception:
+                pass
         
         # Clean up old full params from DELTA commits
         if commit_type == "DELTA":

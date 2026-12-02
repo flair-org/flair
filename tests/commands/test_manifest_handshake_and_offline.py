@@ -109,6 +109,7 @@ def test_push_manifest_handshake_and_reconciliation(
 
     cli_runner.invoke(app, ["init", "--name", "manifest-test-repo", "--skip-base-model"])
     _create_staged_commit(actor_a["cwd"], dummy_pytorch_model, cli_runner)
+    assert cli_runner.invoke(app, ["basemodel", "add", "model.pt"]).exit_code == 0
 
     flair_dir = actor_a["cwd"] / ".flair"
     from flair_cli.cli.utils.local_commits import _get_latest_local_commit
@@ -246,6 +247,7 @@ def test_push_terminal_handshake_when_up_to_date(
 
     cli_runner.invoke(app, ["init", "--name", "uptodate-test-repo", "--skip-base-model"])
     _create_staged_commit(actor_a["cwd"], dummy_pytorch_model, cli_runner)
+    assert cli_runner.invoke(app, ["basemodel", "add", "model.pt"]).exit_code == 0
 
     flair_dir = actor_a["cwd"] / ".flair"
     from flair_cli.cli.utils.local_commits import _get_latest_local_commit

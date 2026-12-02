@@ -38,6 +38,12 @@ def test_commit_pipeline_full_success(
     with patch("flair_cli.cli.init.api_client.create_repo", return_value=repo_resp):
         cli_runner.invoke(app, ["init", "--name", "pipe-repo", "--framework", "PyTorch", "--skip-base-model"])
 
+    # Mark repo as already having a base model on remote so legacy seqpush fallback tests focus on commit pipeline steps
+    repo_file = actor_a["cwd"] / ".flair" / "repo.json"
+    rc = json.loads(repo_file.read_text(encoding="utf-8"))
+    rc["baseModelHash"] = "bafyexistingbasemodel"
+    repo_file.write_text(json.dumps(rc), encoding="utf-8")
+
     _setup_staged_commit(actor_a["cwd"], dummy_pytorch_model, cli_runner)
 
     steps_called = []
@@ -101,6 +107,12 @@ def test_commit_pipeline_aborts_when_zkml_not_unique(
     with patch("flair_cli.cli.init.api_client.create_repo", return_value=repo_resp):
         cli_runner.invoke(app, ["init", "--name", "pipe-repo", "--framework", "PyTorch", "--skip-base-model"])
 
+    # Mark repo as already having a base model on remote so legacy seqpush fallback tests focus on commit pipeline steps
+    repo_file = actor_a["cwd"] / ".flair" / "repo.json"
+    rc = json.loads(repo_file.read_text(encoding="utf-8"))
+    rc["baseModelHash"] = "bafyexistingbasemodel"
+    repo_file.write_text(json.dumps(rc), encoding="utf-8")
+
     _setup_staged_commit(actor_a["cwd"], dummy_pytorch_model, cli_runner)
 
     steps_called = []
@@ -158,6 +170,12 @@ def test_commit_pipeline_aborts_on_zkml_upload_failure(
     repo_resp = {"id": "r-id", "hash": "r-hash", "repoHash": "r-hash", "name": "pipe-repo", "metadata": {"framework": "PyTorch"}}
     with patch("flair_cli.cli.init.api_client.create_repo", return_value=repo_resp):
         cli_runner.invoke(app, ["init", "--name", "pipe-repo", "--framework", "PyTorch", "--skip-base-model"])
+
+    # Mark repo as already having a base model on remote so legacy seqpush fallback tests focus on commit pipeline steps
+    repo_file = actor_a["cwd"] / ".flair" / "repo.json"
+    rc = json.loads(repo_file.read_text(encoding="utf-8"))
+    rc["baseModelHash"] = "bafyexistingbasemodel"
+    repo_file.write_text(json.dumps(rc), encoding="utf-8")
 
     _setup_staged_commit(actor_a["cwd"], dummy_pytorch_model, cli_runner)
 

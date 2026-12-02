@@ -10,7 +10,12 @@ from rich.console import Console
 
 from ..api import client as api_client
 from ..api.utils import _base_url, _client_with_auth
-from .utils.basemodel_staging import get_staged_basemodel, is_basemodel_pushed_locally, load_basemodel_state
+from .utils.basemodel_staging import (
+    get_staged_basemodel,
+    has_pushed_commits_locally,
+    is_basemodel_pushed_locally,
+    load_basemodel_state,
+)
 from .utils.local_commits import _get_all_local_commits, _get_flair_dir, _get_head_info, _get_latest_local_commit
 from .utils.repo_state import _load_repo_hash, _short_hash
 
@@ -155,7 +160,7 @@ def status() -> None:
         console.print(f"Base model: STAGED ({bm_meta.get('fileName')})")
     elif is_basemodel_pushed_locally(repo_cfg, flair_dir):
         console.print("Base model: PUSHED")
-    elif not head_hash or head_hash == "_GENESIS_COMMIT_":
+    elif not has_pushed_commits_locally(flair_dir):
         console.print("Base model: missing (required for first push)")
     else:
         bm_state = load_basemodel_state(flair_dir)
