@@ -223,7 +223,30 @@ class MockFederatedBackend:
         self.commits: dict[str, dict] = {}
         self.keys = [{"fingerprint": "SHA256:mockfingerprint123456789", "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey"}]
         self.call_counts: dict[str, int] = {}
+        self.received_manifest_payloads: list[dict] = []
         self.received_finalize_payloads: list[dict] = []
+        self.staged_basemodel_receipts: dict[str, dict] = {}
+        self.basemodel_upload_calls: int = 0
+        self.enforce_mandatory_basemodel: bool = True
+
+    def _current_caller_principal(self) -> str | None:
+        try:
+            from flair_cli.core.session import load_session
+            sess = load_session()
+            if sess:
+                return sess.principal or sess.wallet_address
+        except Exception:
+            pass
+        return None
+
+    def _make_error_resp(self, status_code: int, message: str):
+        err_resp = MagicMock()
+        err_resp.status_code = status_code
+        err_resp.json.return_value = {"error": {"message": message}}
+        err_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
+            message, request=MagicMock(), response=err_resp
+        )
+        return err_resp
 
     def create_repo(self, payload):
         self.repo_name = payload.get("name", self.repo_name)
@@ -341,9 +364,67 @@ class MockFederatedBackend:
 
         if "push/manifest" in url_str:
             json_body = kwargs.get("json", {})
+            self.received_manifest_payloads.append(json_body)
             bname = json_body.get("targetBranch", {}).get("name", "main")
             self._current_push_branch = bname
             commits_in_manifest = json_body.get("commits", [])
+            base_model_req = json_body.get("baseModel")
+
+            repo_has_commits = bool(self.commits) or any(
+                bool(b.get("commits")) for b in self.branches.values()
+            )
+            first_prev = commits_in_manifest[0].get("previousCommitHash") if commits_in_manifest else None
+            is_genesis = (not first_prev) or (first_prev == "_GENESIS_COMMIT_")
+
+            bm_negotiation = None
+            if base_model_req:
+                caller = self._current_caller_principal()
+                if caller and caller != self.owner_address and caller not in self.admin_ids:
+                    return self._make_error_resp(
+                        403,
+                        "Only the repository owner or an admin can upload the base model.",
+                    )
+                if self.base_model_cid or self.base_model_url:
+                    return self._make_error_resp(
+                        409,
+                        "Base model already exists and cannot be overwritten.",
+                    )
+                if repo_has_commits or not is_genesis:
+                    return self._make_error_resp(
+                        409,
+                        "Base model can only be uploaded with the first commit in an empty repository.",
+                    )
+                bm_sha = base_model_req.get("sha256", "mocksha")
+                cached_receipt = self.staged_basemodel_receipts.get(bm_sha)
+                if cached_receipt:
+                    bm_negotiation = {
+                        "needsUpload": False,
+                        "uploadToken": None,
+                        "receiptToken": cached_receipt["baseModelReceiptToken"],
+                        "cid": cached_receipt["cid"],
+                        "fileExtension": cached_receipt["fileExtension"],
+                        "url": cached_receipt["url"],
+                    }
+                else:
+                    bm_negotiation = {
+                        "needsUpload": True,
+                        "uploadToken": f"mock-bm-upload-token-{bm_sha[:8]}",
+                        "receiptToken": None,
+                        "cid": None,
+                        "fileExtension": base_model_req.get("fileExtension", ".pt"),
+                        "url": None,
+                    }
+            elif (
+                self.enforce_mandatory_basemodel
+                and not repo_has_commits
+                and not self.base_model_cid
+                and not self.base_model_url
+                and is_genesis
+            ):
+                return self._make_error_resp(
+                    400,
+                    "The first commit of a repository must include a base model.",
+                )
 
             existing_commit_hash_map = {}
             missing_commits = []
@@ -380,16 +461,30 @@ class MockFederatedBackend:
 
             is_up_to_date = (len(commits_in_manifest) > 0 and len(missing_commits) == 0)
 
-            resp.json.return_value = {
-                "data": {
-                    "pushSessionId": "mock-push-session-123",
-                    "status": "UP_TO_DATE" if is_up_to_date else "NEGOTIATED",
-                    "branchHash": f"branch-{bname}-hash",
-                    "upToDate": is_up_to_date,
-                    "existingCommitHashMap": existing_commit_hash_map,
-                    "missingCommits": missing_commits
-                }
+            manifest_resp_data = {
+                "pushSessionId": "mock-push-session-123",
+                "status": "UP_TO_DATE" if is_up_to_date else "NEGOTIATED",
+                "branchHash": f"branch-{bname}-hash",
+                "upToDate": is_up_to_date,
+                "existingCommitHashMap": existing_commit_hash_map,
+                "missingCommits": missing_commits
             }
+            if bm_negotiation is not None:
+                manifest_resp_data["baseModel"] = bm_negotiation
+
+            resp.json.return_value = {"data": manifest_resp_data}
+        elif "push/basemodel-upload" in url_str:
+            self.basemodel_upload_calls += 1
+            data_fields = kwargs.get("data", {})
+            bm_sha = data_fields.get("sha256", "mocksha")
+            receipt = {
+                "baseModelReceiptToken": f"mock-bm-receipt-{bm_sha[:8]}",
+                "cid": f"bafybasemodel{bm_sha[:12]}",
+                "fileExtension": ".pt",
+                "url": f"https://flair.mock/basemodel/{bm_sha[:12]}.pt",
+            }
+            self.staged_basemodel_receipts[bm_sha] = receipt
+            resp.json.return_value = {"data": receipt}
         elif "push/finalize" in url_str:
             json_body = kwargs.get("json", {})
             self.received_finalize_payloads.append(json_body)
@@ -411,14 +506,30 @@ class MockFederatedBackend:
                     if c_sha not in self.branches[bname]["commits"]:
                         self.branches[bname]["commits"].append(c_sha)
             latest_hash = list(hash_map.values())[-1] if hash_map else "sha256-head"
-            resp.json.return_value = {
-                "data": {
-                    "success": True,
-                    "branchHead": latest_hash,
-                    "commitHashMap": hash_map,
-                    "verificationStatus": "PENDING"
-                }
+
+            bm_final_resp = None
+            bm_receipt_token = json_body.get("baseModelReceiptToken")
+            if bm_receipt_token:
+                matched = next(
+                    (r for r in self.staged_basemodel_receipts.values() if r["baseModelReceiptToken"] == bm_receipt_token),
+                    None,
+                )
+                cid = matched["cid"] if matched else "bafybasemodelfinal"
+                url = matched["url"] if matched else "https://flair.mock/basemodel/final.pt"
+                ext = matched["fileExtension"] if matched else ".pt"
+                self.base_model_cid = cid
+                self.base_model_url = url
+                bm_final_resp = {"cid": cid, "fileExtension": ext, "url": url}
+
+            finalize_data = {
+                "success": True,
+                "branchHead": latest_hash,
+                "commitHashMap": hash_map,
+                "verificationStatus": "PENDING"
             }
+            if bm_final_resp:
+                finalize_data["baseModel"] = bm_final_resp
+            resp.json.return_value = {"data": finalize_data}
         elif "commit/create/initiate" in url_str:
             resp.json.return_value = {
                 "sessionId": "mock-session-123",
@@ -452,7 +563,8 @@ class MockFederatedBackend:
                     "cid": self.base_model_cid,
                     "fileExtension": ".pt",
                     "url": self.base_model_url
-                }
+                },
+                "warning": "DEPRECATED: Direct base model upload via /basemodel/upload is deprecated and will be discontinued."
             }
         elif "branch/create" in url_str:
             json_body = kwargs.get("json", {})
@@ -494,13 +606,17 @@ class MockFederatedBackend:
         elif "/branch" in url_str:
             resp.json.return_value = {"data": self.get_branches(self.repo_hash)}
         elif "/repo/hash/" in url_str:
+            has_commits = bool(self.commits) or any(bool(b.get("commits")) for b in self.branches.values())
             resp.json.return_value = {
                 "data": {
                     "hash": self.repo_hash,
                     "id": self.repo_id,
                     "name": self.repo_name,
                     "ownerAddress": self.owner_address,
-                    "adminIds": [self.owner_address]
+                    "adminIds": list(self.admin_ids),
+                    "baseModelHash": self.base_model_cid,
+                    "hasCommits": has_commits,
+                    "isEmpty": not has_commits,
                 }
             }
         else:

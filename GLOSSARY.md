@@ -15,8 +15,12 @@ _Avoid_: Worker, client, agent, node
 ## Model Lifecycle & Storage
 
 **Base Model**:
-The immutable founding model weights registered at repository initialization, serving as the root ancestor for all parameter deltas.
+The immutable founding model weights registered atomically with a repository's first (genesis) commit by an Admin through the Push Manifest Handshake, serving as the mandatory root ancestor for all subsequent commits and parameter deltas.
 _Avoid_: Pretrained model, seed weights, root model
+
+**Staged Base Model**:
+A Base Model file copied into `.flair/.basemodel/` and tracked in `.flair/basemodel.json` (`status: "STAGED"`) offline via `flair basemodel add` or `flair init` prior to the repository's first push. Mutable while unpushed; immutable once finalized on FlairHub.
+_Avoid_: Pending base model, cached base model, local base weights
 
 **Checkpoint Commit**:
 A commit storing a complete snapshot of all model parameters, serving as a boundary for reconstruction.

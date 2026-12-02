@@ -11,6 +11,7 @@ import hashlib
 
 from .utils.local_commits import _get_commit_by_hash, _get_head_info, _get_latest_local_commit
 from .utils.architecture import ArchitectureMismatch, compute_architecture_hash, resolve_commit_type
+from .utils.basemodel_staging import get_staged_basemodel, is_basemodel_pushed_locally
 from .utils.class_space import compute_class_space_hash
 from .utils.param_io import _load_numpy_params as _shared_load_numpy_params
 from .utils.param_io import _load_pytorch_params as _shared_load_pytorch_params
@@ -541,7 +542,24 @@ def finalize(
             console.print(f"  [dim]Retained: full parameters (for reconstruction)[/dim]")
 
         _delete_staged_metrics(flair_dir)
-        
+
+        # Remind user when finalizing the first (genesis) commit without a staged base model
+        if previous_commit_hash == "_GENESIS_COMMIT_":
+            repo_cfg = None
+            repo_file = flair_dir / "repo.json"
+            if repo_file.exists():
+                try:
+                    with open(repo_file, "r", encoding="utf-8") as rf:
+                        repo_cfg = json.load(rf)
+                except Exception:
+                    repo_cfg = None
+            if not get_staged_basemodel(flair_dir) and not is_basemodel_pushed_locally(repo_cfg, flair_dir):
+                console.print(
+                    "\n[yellow]⚠ Reminder: This is the first commit in the repository.[/yellow]\n"
+                    "[yellow]  The first commit mandatorily requires a base model before pushing.[/yellow]\n"
+                    "[yellow]  Stage one with: flair basemodel add <model_file>[/yellow]"
+                )
+
         console.print(f"\n[dim]Next step:[/dim]")
         console.print(f"  Run 'flair push' to upload commit to repository")
         

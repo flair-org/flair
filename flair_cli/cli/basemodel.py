@@ -13,6 +13,13 @@ import httpx
 from ..api import client as api_client
 from ..core.config import ALLOWED_BASE_MODEL_EXTENSIONS
 from ..core.session import load_session
+from .utils.basemodel_staging import (
+    get_basemodel_meta_path,
+    get_staged_basemodel,
+    load_basemodel_state,
+    stage_basemodel_file,
+    unstage_basemodel,
+)
 from .utils.errors import handle_cli_exception
 
 app = typer.Typer()
@@ -188,39 +195,47 @@ def upload_base_model(repo_hash: str, file_path: Path, force: bool = False) -> b
 
 @app.command()
 def add(
-    filename: str = typer.Argument(..., help="Base model file to upload"),
-    force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation prompts")
+    filename: str = typer.Argument(..., help="Base model file to stage locally for the first push"),
+    force: bool = typer.Option(False, "--force", "-f", help="Replace an already-staged unpushed base model")
 ):
-    """Upload a base model file to the current repository.
-    
+    """Stage a base model file locally for atomic upload during the repository's first push.
+
+    Runs 100% offline. Only a repository owner or admin may upload a base model, and
+    only with the repository's first (genesis) commit.
+
     Example:
       flair basemodel add model.pt
       flair basemodel add architecture.onnx --force
     """
-    # Get current repo
     repo = _get_current_repo()
     if not repo:
         console.print("[red]Not in a Flair repository. Run 'flair init' first.[/red]")
         raise typer.Exit(code=1)
-    
-    repo_hash = repo.get("hash") or repo.get("repoHash")
-    if not repo_hash:
-        console.print("[red]Could not determine repository hash[/red]")
-        raise typer.Exit(code=1)
-    
-    if not _check_user_authorization(repo_hash):
-        console.print("[red]Permission denied: only repository owner or admin can upload a base model.[/red]")
-        raise typer.Exit(code=2)
-    
 
-    # Resolve file path
+    current_session = load_session()
+    principal = None
+    if current_session:
+        principal = current_session.principal or current_session.wallet_address
+
     file_path = Path(filename)
     if not file_path.is_absolute():
         file_path = Path.cwd() / filename
-    
-    success = upload_base_model(repo_hash, file_path, force)
+
+    success, message, exit_code, meta = stage_basemodel_file(
+        file_path=file_path,
+        force=force,
+        repo_config=repo,
+        principal=principal,
+    )
     if not success:
-        raise typer.Exit(code=1)
+        console.print(f"[red]{message}[/red]")
+        raise typer.Exit(code=exit_code)
+
+    console.print("✓ Base model staged locally for first push!", style="green")
+    if meta:
+        console.print(f"  File: {meta['fileName']} ({meta['size'] / 1024:.2f} KB)")
+        console.print(f"  SHA-256: {meta['sha256'][:16]}...")
+        console.print("  Status: STAGED (will be uploaded atomically on 'flair push')")
 
 
 app.command(name="upload", help="Alias for 'flair basemodel add'")(add)
@@ -228,20 +243,44 @@ app.command(name="upload", help="Alias for 'flair basemodel add'")(add)
 
 @app.command()
 def check():
-    """Check if current repository has a base model."""
+    """Check local staged and remote base model status for the current repository."""
     repo = _get_current_repo()
     if not repo:
         console.print("[red]Not in a Flair repository[/red]")
         raise typer.Exit(code=1)
-    
+
+    staged = get_staged_basemodel()
+    if staged:
+        meta, _ = staged
+        console.print("[green]✓ Base model staged locally (pending first push)[/green]")
+        console.print(f"  File: {meta.get('fileName')} ({meta.get('size', 0) / 1024:.2f} KB)")
+        console.print(f"  SHA-256: {str(meta.get('sha256', ''))[:16]}...")
+        return
+
+    local_state = load_basemodel_state()
+    if local_state and local_state.get("status") == "PUSHED":
+        console.print("[green]✓ Base model exists (PUSHED)[/green]")
+        if local_state.get("cid"):
+            console.print(f"  CID: {local_state.get('cid')}")
+        if local_state.get("url"):
+            console.print(f"  URL: {local_state.get('url')}")
+        return
+
     repo_hash = repo.get("hash") or repo.get("repoHash")
-    exists, url = _check_base_model_exists(repo_hash)
-    
+    if not repo_hash:
+        console.print("[dim]No base model staged or uploaded[/dim]")
+        return
+
+    try:
+        exists, url = _check_base_model_exists(repo_hash)
+    except Exception:
+        exists, url = False, None
+
     if exists:
         console.print("[green]✓ Base model exists[/green]")
         console.print(f"  URL: {url}")
     else:
-        console.print("[dim]No base model uploaded[/dim]")
+        console.print("[dim]No base model staged or uploaded[/dim]")
 
 
 @app.command()
@@ -278,12 +317,27 @@ def download(
 def delete(
     confirm: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt")
 ):
-    """Delete base model from current repository."""
+    """Unstage a local unpushed base model, or delete an uploaded remote base model (admin)."""
     repo = _get_current_repo()
     if not repo:
         console.print("[red]Not in a Flair repository[/red]")
         raise typer.Exit(code=1)
-    
+
+    # If a base model is only locally staged (unpushed), unstage it offline
+    local_state = load_basemodel_state()
+    if local_state and local_state.get("status") == "STAGED":
+        if not confirm:
+            proceed = typer.confirm("Are you sure you want to unstage the local base model?", default=False)
+            if not proceed:
+                console.print("[dim]Deletion cancelled[/dim]")
+                return
+        removed, msg = unstage_basemodel()
+        if removed:
+            console.print(f"✓ {msg}", style="green")
+        else:
+            console.print(f"[yellow]{msg}[/yellow]")
+        return
+
     repo_hash = repo.get("hash") or repo.get("repoHash")
     if not repo_hash:
         console.print("[red]Could not determine repository hash[/red]")
@@ -293,7 +347,7 @@ def delete(
         console.print("[red]Permission denied: only repository owner or admin can delete a base model.[/red]")
         raise typer.Exit(code=2)
 
-    # Check if model exists
+    # Check if model exists remotely
     exists, _ = _check_base_model_exists(repo_hash)
     if not exists:
         console.print("[yellow]No base model to delete[/yellow]")
@@ -307,6 +361,9 @@ def delete(
     
     try:
         api_client.delete_base_model(repo_hash)
+        meta_path = get_basemodel_meta_path()
+        if meta_path.exists():
+            meta_path.unlink()
         console.print("✓ Base model deleted", style="green")
     except typer.Exit:
         raise

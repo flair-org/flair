@@ -188,6 +188,9 @@ The push response assigns commits an initial verification status (`PENDING_VERIF
 
 ---
 
+> [!NOTE]
+> **Base Model Handshake Extension**: See [ADR 0006](0006-local-first-base-model-staging-and-push-handshake.md) for the extension to `/push/manifest`, `/push/basemodel-upload`, and `/push/finalize` that stages Base Models offline and registers them atomically with a repository's first (genesis) commit.
+
 ## Consequences
 - **Positive**: `flair init` and `flair branch` work completely offline without network latency or credential requirements.
 - **Positive**: Network overhead during push is dramatically reduced by negotiating missing objects in a single manifest request.

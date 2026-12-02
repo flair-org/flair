@@ -32,6 +32,12 @@ from .utils.commit_signing import (
     sign_canonical_payload,
 )
 from .utils.local_commits import _is_commit_complete
+from .utils.basemodel_staging import (
+    build_manifest_basemodel_descriptor,
+    get_staged_basemodel,
+    is_basemodel_pushed_locally,
+    mark_basemodel_pushed,
+)
 from .utils.commit_reconciliation import apply_commit_hash_reconciliation, recover_pending_reconciliation_if_needed
 from .utils.errors import handle_cli_exception
 
@@ -188,6 +194,22 @@ def _check_remote_repo_exists(repo_hash: str) -> bool:
         return False
 
 
+def _get_remote_repo_info(repo_hash: str) -> dict | None:
+    """Best-effort fetch of remote repository metadata (baseModelHash, isEmpty, ownerAddress)."""
+    try:
+        with _client_with_auth() as client:
+            response = client.get(f"{_base_url()}/api/repo/hash/{repo_hash}")
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+            if isinstance(payload, dict):
+                data = payload.get("data", payload)
+                return data if isinstance(data, dict) else None
+            return None
+    except Exception:
+        return None
+
+
 def _compute_param_hash(file_path: Path) -> str:
     """Compute SHA256 hash of params file."""
     sha256 = hashlib.sha256()
@@ -312,13 +334,64 @@ def push(
         # -------------------------------------------------------------
         # Phase 1: Push Manifest Handshake Negotiation
         # -------------------------------------------------------------
-        console.print("[cyan]Phase 1/4: Negotiating push manifest handshake...[/cyan]")
+        flair_dir = _get_flair_dir()
+        staged_basemodel = get_staged_basemodel(flair_dir)
+        basemodel_descriptor = build_manifest_basemodel_descriptor(flair_dir)
+
+        remote_repo_info = _get_remote_repo_info(repo_hash)
+        remote_has_basemodel = bool(
+            remote_repo_info
+            and (remote_repo_info.get("baseModelHash") or remote_repo_info.get("baseModel"))
+        )
+        remote_has_commits = bool(
+            remote_repo_info
+            and (
+                remote_repo_info.get("hasCommits") is True
+                or remote_repo_info.get("isEmpty") is False
+            )
+        )
+
         remote_head_hash = None
         try:
             if local_branch_hash:
                 remote_head_hash = _get_remote_latest_commit(repo_hash, local_branch_hash)
         except Exception:
             remote_head_hash = None
+
+        first_commit_prev = commits_to_push[0][0].get("previousCommitHash")
+        is_genesis_push = (not first_commit_prev) or (first_commit_prev == "_GENESIS_COMMIT_")
+
+        # Pre-flight Base Model Invariant Checks (ADR 0006)
+        if staged_basemodel:
+            if not is_genesis_push or remote_head_hash or remote_has_commits:
+                console.print(
+                    "[red]✗ Base model can only be uploaded with the first commit in an empty repository.[/red]\n"
+                    "[yellow]Remove the staged base model locally with: flair basemodel delete[/yellow]"
+                )
+                raise typer.Exit(code=1)
+            if remote_has_basemodel or is_basemodel_pushed_locally(repo_config, flair_dir):
+                console.print(
+                    "[red]✗ Base model already exists on this repository. Base models are immutable.[/red]\n"
+                    "[yellow]Remove the staged base model locally with: flair basemodel delete[/yellow]"
+                )
+                raise typer.Exit(code=1)
+        else:
+            if (
+                is_genesis_push
+                and remote_head_hash is None
+                and parent_branch_hash is None
+                and not remote_has_commits
+                and not remote_has_basemodel
+                and not is_basemodel_pushed_locally(repo_config, flair_dir)
+            ):
+                console.print(
+                    "[red]✗ First commit mandatorily requires a base model.[/red]\n"
+                    "[yellow]Stage a base model before pushing the repository's first commit:[/yellow]\n"
+                    "  flair basemodel add <model_file>"
+                )
+                raise typer.Exit(code=1)
+
+        console.print("[cyan]Phase 1/4: Negotiating push manifest handshake...[/cyan]")
 
         manifest_payload = {
             "clientVersion": "1.0.0",
@@ -354,6 +427,8 @@ def push(
                 for c_data, c_dir in commits_to_push
             ]
         }
+        if basemodel_descriptor:
+            manifest_payload["baseModel"] = basemodel_descriptor
 
         manifest_negotiated = False
         negotiation_data = None
@@ -361,10 +436,33 @@ def push(
             negotiation_data = api_client.push_manifest(repo_hash, manifest_payload)
             if negotiation_data and isinstance(negotiation_data, dict) and negotiation_data.get("pushSessionId"):
                 manifest_negotiated = True
+        except httpx.HTTPStatusError as e:
+            status_code = e.response.status_code if e.response is not None else None
+            if status_code in (404, 405, 501):
+                manifest_negotiated = False
+            else:
+                err_msg = str(e)
+                try:
+                    err_json = e.response.json()
+                    if isinstance(err_json, dict):
+                        err_obj = err_json.get("error")
+                        if isinstance(err_obj, dict) and err_obj.get("message"):
+                            err_msg = err_obj["message"]
+                        elif err_json.get("message"):
+                            err_msg = err_json["message"]
+                except Exception:
+                    pass
+                console.print(f"[red]✗ Push manifest rejected ({status_code}): {err_msg}[/red]")
+                raise typer.Exit(code=2 if status_code == 403 else 1)
         except Exception:
             manifest_negotiated = False
 
         if not manifest_negotiated or not negotiation_data or not isinstance(negotiation_data, dict) or not negotiation_data.get("pushSessionId"):
+            if staged_basemodel:
+                console.print(
+                    "[red]✗ Backend does not support the Push Manifest Handshake required to upload a staged base model.[/red]"
+                )
+                raise typer.Exit(code=1)
             console.print("[dim]Backend does not support manifest handshake. Falling back to sequential push...[/dim]")
             return seqpush(branch_name=branch_name, upstream=upstream)
 
@@ -373,6 +471,7 @@ def push(
         up_to_date = negotiation_data.get("upToDate", False)
         existing_commit_hash_map: dict[str, str] = negotiation_data.get("existingCommitHashMap") or {}
         missing_commits_desc = negotiation_data.get("missingCommits") or []
+        bm_negotiation = negotiation_data.get("baseModel") if isinstance(negotiation_data.get("baseModel"), dict) else None
 
         console.print(f"[green]✓ Manifest negotiated (Session: {push_session_id[:16]}...)[/green]")
 
@@ -381,6 +480,13 @@ def push(
         # -------------------------------------------------------------
         if up_to_date or len(missing_commits_desc) == 0:
             console.print("[green]✓ Remote branch is already up to date.[/green]")
+            if staged_basemodel and bm_negotiation and not bm_negotiation.get("needsUpload") and bm_negotiation.get("cid"):
+                mark_basemodel_pushed(
+                    cid=bm_negotiation.get("cid"),
+                    url=bm_negotiation.get("url"),
+                    file_extension=bm_negotiation.get("fileExtension"),
+                    flair_dir=flair_dir,
+                )
             if existing_commit_hash_map:
                 console.print("[dim]Applying local hash reconciliation for existing remote commits...[/dim]")
                 apply_commit_hash_reconciliation(
@@ -391,9 +497,47 @@ def push(
             raise typer.Exit(0)
 
         # -------------------------------------------------------------
-        # Phase 3: Serial Upload of Missing Artifacts
+        # Phase 3: Serial Upload of Missing Artifacts (Base Model + Commits)
         # -------------------------------------------------------------
         console.print(f"\n[cyan]Phase 2/4: Uploading missing artifacts for {len(missing_commits_desc)} commit(s)...[/cyan]")
+
+        # 3a. Staged Base Model Upload (if negotiated)
+        base_model_receipt_token = None
+        base_model_cid = None
+        base_model_url = None
+        base_model_ext = None
+        if bm_negotiation:
+            base_model_receipt_token = bm_negotiation.get("receiptToken")
+            base_model_cid = bm_negotiation.get("cid")
+            base_model_url = bm_negotiation.get("url")
+            base_model_ext = bm_negotiation.get("fileExtension")
+            if bm_negotiation.get("needsUpload") and not base_model_receipt_token:
+                if not staged_basemodel:
+                    console.print("[red]✗ Backend requested base model upload, but no local staged base model was found.[/red]")
+                    raise typer.Exit(code=1)
+                bm_meta, bm_staged_path = staged_basemodel
+                bm_upload_token = bm_negotiation.get("uploadToken")
+                if not bm_upload_token:
+                    console.print("[red]✗ Backend did not provide a baseModel uploadToken.[/red]")
+                    raise typer.Exit(code=1)
+                console.print(f"[dim]Uploading staged base model: {bm_meta['fileName']} ({bm_meta['size'] / 1024:.2f} KB)...[/dim]")
+                bm_upload_resp = api_client.push_basemodel_upload(
+                    repo_hash=repo_hash,
+                    file_path=bm_staged_path,
+                    push_session_id=push_session_id,
+                    upload_token=bm_upload_token,
+                    sha256=bm_meta["sha256"],
+                )
+                base_model_receipt_token = bm_upload_resp.get("baseModelReceiptToken")
+                base_model_cid = bm_upload_resp.get("cid")
+                base_model_url = bm_upload_resp.get("url")
+                base_model_ext = bm_upload_resp.get("fileExtension") or bm_meta.get("fileExtension")
+                if not base_model_receipt_token:
+                    console.print("[red]✗ Failed to obtain baseModelReceiptToken from backend.[/red]")
+                    raise typer.Exit(code=1)
+                console.print(f"[green]✓ Base model uploaded to push session (CID: {str(base_model_cid or '')[:16]}...)[/green]")
+            elif base_model_receipt_token:
+                console.print("[green]✓ Base model already uploaded in push session (resumed)[/green]")
         missing_desc_by_local_id = {item["localCommitHash"]: item for item in missing_commits_desc}
         commits_by_local_id = {c_data["commitHash"]: (c_data, c_dir) for c_data, c_dir in commits_to_push}
 
@@ -584,12 +728,25 @@ def push(
             "pushSessionId": push_session_id,
             "commits": envelopes
         }
+        if base_model_receipt_token:
+            finalize_payload["baseModelReceiptToken"] = base_model_receipt_token
 
         finalize_resp = api_client.push_finalize(repo_hash, finalize_payload)
         server_commit_map: dict[str, str] = finalize_resp.get("commitHashMap", {})
         new_branch_head: str = finalize_resp.get("branchHead", "")
 
         console.print(f"[green]✓ Batch finalized by backend (HEAD: {new_branch_head[:16]}...)[/green]")
+
+        # Post-finalize Base Model transition: mark PUSHED and remove temporary staged copy
+        if staged_basemodel or base_model_receipt_token or isinstance(finalize_resp.get("baseModel"), dict):
+            bm_final = finalize_resp.get("baseModel") if isinstance(finalize_resp.get("baseModel"), dict) else {}
+            mark_basemodel_pushed(
+                cid=bm_final.get("cid") or base_model_cid,
+                url=bm_final.get("url") or base_model_url,
+                file_extension=bm_final.get("fileExtension") or base_model_ext,
+                flair_dir=flair_dir,
+            )
+            console.print("[green]✓ Base model registered atomically with repository (staged copy cleaned up)[/green]")
 
         # -------------------------------------------------------------
         # Phase 5: Local Journaled Commit Hash Reconciliation
@@ -657,6 +814,13 @@ def seqpush(
 
     try:
         recover_pending_reconciliation_if_needed()
+        if get_staged_basemodel():
+            console.print(
+                "[red]✗ A base model is staged locally for the repository's first push.[/red]\n"
+                "[yellow]'flair seqpush' does not support atomic base model uploads. "
+                "Please use 'flair push' instead.[/yellow]"
+            )
+            raise typer.Exit(code=1)
         all_local_commits = _get_all_local_commits()
         if not all_local_commits:
             console.print("[red]No local commits found. Run 'flair add' first.[/red]")

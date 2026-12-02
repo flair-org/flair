@@ -10,6 +10,7 @@ from rich.console import Console
 
 from ..api import client as api_client
 from ..api.utils import _base_url, _client_with_auth
+from .utils.basemodel_staging import get_staged_basemodel, is_basemodel_pushed_locally, load_basemodel_state
 from .utils.local_commits import _get_all_local_commits, _get_flair_dir, _get_head_info, _get_latest_local_commit
 from .utils.repo_state import _load_repo_hash, _short_hash
 
@@ -137,3 +138,26 @@ def status() -> None:
     console.print(f"ZKP: {mark(zkp_ok)}")
     console.print(f"Message: {mark(message_ok)}")
     console.print(f"Unpushed commits: {unpushed_count}")
+
+    repo_cfg = None
+    repo_file = flair_dir / "repo.json"
+    if repo_file.exists():
+        try:
+            import json
+            with open(repo_file, "r", encoding="utf-8") as rf:
+                repo_cfg = json.load(rf)
+        except Exception:
+            repo_cfg = None
+
+    staged_bm = get_staged_basemodel(flair_dir)
+    if staged_bm:
+        bm_meta, _ = staged_bm
+        console.print(f"Base model: STAGED ({bm_meta.get('fileName')})")
+    elif is_basemodel_pushed_locally(repo_cfg, flair_dir):
+        console.print("Base model: PUSHED")
+    elif not head_hash or head_hash == "_GENESIS_COMMIT_":
+        console.print("Base model: missing (required for first push)")
+    else:
+        bm_state = load_basemodel_state(flair_dir)
+        if bm_state and bm_state.get("status"):
+            console.print(f"Base model: {bm_state.get('status')}")

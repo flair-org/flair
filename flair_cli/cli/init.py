@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from ..api import client as api_client
 from ..core.config import ALLOWED_BASE_MODEL_EXTENSIONS
 from ..core.session import load_session
+from .utils.basemodel_staging import stage_basemodel_file
 from .utils.errors import handle_cli_exception
 
 app = typer.Typer()
@@ -144,14 +145,57 @@ def init(
         console.print(f"  Location: {flair_dir}")
         console.print("[dim]Local-first repository initialized. No remote network calls made.[/dim]")
 
-        # Check for base model files without making remote upload calls
+        # Check for base model files and offer to stage one locally (100% offline)
         if not skip_base_model:
             base_model_files = _find_base_model_files()
             if base_model_files:
                 console.print(f"\n[cyan]Found {len(base_model_files)} base model file(s) in current directory:[/cyan]")
                 for idx, file in enumerate(base_model_files, 1):
                     console.print(f"  {idx}. {file.name}")
-                console.print("[dim]Base model detected. It will be uploaded when pushing to a remote repository.[/dim]")
+                try:
+                    should_stage = typer.confirm(
+                        "Would you like to stage a base model locally for the first push?",
+                        default=True,
+                    )
+                    if should_stage:
+                        if len(base_model_files) == 1:
+                            selected_file = base_model_files[0]
+                        else:
+                            choice = typer.prompt(
+                                f"Select file number (1-{len(base_model_files)})",
+                                type=int,
+                                default=1,
+                            )
+                            if 1 <= choice <= len(base_model_files):
+                                selected_file = base_model_files[choice - 1]
+                            else:
+                                console.print("[yellow]Invalid selection; skipping base model staging.[/yellow]")
+                                selected_file = None
+                        if selected_file is not None:
+                            ok, msg, _, meta = stage_basemodel_file(
+                                file_path=selected_file,
+                                force=True,
+                                flair_dir=flair_dir,
+                                repo_config=repo_data,
+                                principal=owner,
+                            )
+                            if ok and meta:
+                                console.print(
+                                    f"[green]✓ Base model '{meta['fileName']}' staged locally "
+                                    "(will be uploaded atomically on first 'flair push').[/green]"
+                                )
+                            else:
+                                console.print(f"[yellow]Could not stage base model: {msg}[/yellow]")
+                    else:
+                        console.print(
+                            "[dim]Skipped base model staging. Remember to run "
+                            "'flair basemodel add <model_file>' before your first push.[/dim]"
+                        )
+                except (EOFError, typer.Abort):
+                    console.print(
+                        "[dim]Base model detected. Run 'flair basemodel add <model_file>' "
+                        "to stage it before your first push.[/dim]"
+                    )
 
     except typer.Exit:
         raise

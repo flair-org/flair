@@ -61,11 +61,15 @@ def add_remote(
 
     # Save repo metadata
     repo_file = flair_dir / "repo.json"
+    owner_addr = repo_info.get("ownerAddress") or repo_info.get("owner")
     repo_data = {
         "name": repo_name,
         "hash": resolved_hash,
+        "repoHash": resolved_hash,
         "id": repo_info.get("id") or resolved_hash,
-        "owner": repo_info.get("ownerAddress") or repo_info.get("owner"),
+        "owner": owner_addr,
+        "ownerAddress": owner_addr,
+        "adminIds": repo_info.get("adminIds", []),
         "metadata": repo_info.get("metadata", {}),
         "baseModel": repo_info.get("baseModel"),
         "baseModelHash": repo_info.get("baseModelHash"),
@@ -122,10 +126,10 @@ def add_remote(
     console.print(f"  Branch:     [green]{head_data['currentBranch']}[/green]")
     console.print(f"  Remote URL: [dim]{_base_url()}[/dim]")
     console.print("\n[dim]Next steps:[/dim]")
-    console.print("  1. Upload model:    flair basemodel upload <weights_file>")
-    console.print("  2. Stage params:    flair params <weights_file>")
-    console.print("  3. Commit snapshot: flair commit -m \"initial model checkpoint\"")
-    console.print("  4. Push to remote:  flair push")
+    console.print("  1. Stage base model: flair basemodel add <weights_file> (required for first commit)")
+    console.print("  2. Stage params:     flair params create --model <weights_file>")
+    console.print("  3. Commit snapshot:  flair commit -m \"initial model checkpoint\"")
+    console.print("  4. Push to remote:   flair push")
 
 
 @app.command("view")
