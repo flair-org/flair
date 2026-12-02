@@ -5,11 +5,15 @@ Design: The CLI starts a temporary local HTTP callback server, opens the browser
 auth URL + cli_redirect parameter. The frontend signs the user in, then redirects back to
 the CLI's callback URL with the session token. The CLI captures the token and saves it.
 
-Session tokens are cached in ~/.flair/session.json with an expiration time (configurable,
-default 7 days). If a valid session exists, users are not prompted to re-authenticate.
+Session tokens are cached in ~/.flair/session.json. Embedded token expiration (JWT `exp`
+claim or `universal` wallet `Expiration Time`) is the single source of truth for Auth Session
+validity; configured `session_timeout_minutes` (default 30 min) is strictly a fallback for
+opaque tokens without an embedded expiration.
 """
 from __future__ import annotations
 from typing import Optional
+import html as html_mod
+import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -22,7 +26,6 @@ import webbrowser
 import time
 import os
 import json
-from datetime import datetime, timedelta
 
 from ..core import session as session_mod
 from ..core import config as config_mod
@@ -241,6 +244,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
     
     def _send_response(self, title: str, message: str, success: bool = True):
         """Send a small, self-contained browser callback page."""
+        safe_title = html_mod.escape(title)
+        safe_message = html_mod.escape(message)
         accent = "#55d6a6" if success else "#ff7d8a"
         icon = "&#10003;" if success else "!"
         html = f"""<!doctype html>
@@ -248,7 +253,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Flair | {title}</title>
+    <title>Flair | {safe_title}</title>
     <style>
         :root {{ color-scheme: dark; }}
         * {{ box-sizing: border-box; }}
@@ -300,8 +305,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
     <main class="panel" role="status">
         <div class="brand">Flair CLI</div>
         <div class="icon" aria-hidden="true">{icon}</div>
-        <h1>{title}</h1>
-        <p>{message}</p>
+        <h1>{safe_title}</h1>
+        <p>{safe_message}</p>
         <p class="hint">You can safely close this tab.</p>
     </main>
 </body>
@@ -336,9 +341,9 @@ def _browser_login(
         # Resolve auth URL with precedence
         resolved_auth_url = _get_auth_url(auth_url)
         
-        # Get session timeout from config
+        # Resolve fallback timeout (used strictly for opaque tokens without embedded exp)
         cfg = config_mod.load_config()
-        session_timeout_hours = cfg.session_timeout_hours
+        fallback_timeout_minutes = config_mod.get_fallback_session_timeout_minutes(cfg)
         
         # Reset callback handler state
         CallbackHandler.token = None
@@ -382,11 +387,24 @@ def _browser_login(
             if CallbackHandler.token and CallbackHandler.principal:
                 server.shutdown()
                 
-                # Calculate expiration time
-                expires_at = datetime.utcnow() + timedelta(hours=session_timeout_hours)
-                expires_at_str = expires_at.isoformat() + "Z"
+                # Derive expiration from the token's embedded expiry (fallback only for opaque tokens)
+                expires_dt, _ = session_mod.resolve_session_expiry(
+                    CallbackHandler.token,
+                    fallback_minutes=fallback_timeout_minutes,
+                )
+                if session_mod.is_expiry_passed(expires_dt):
+                    console.print(
+                        "[bold red]Authentication failed:[/bold red] Received an already-expired session token from the browser.",
+                        style="bold red",
+                    )
+                    console.print(
+                        "[yellow]Sign out in the browser auth page and sign in again, then re-run 'flair auth login'.[/yellow]"
+                    )
+                    raise typer.Exit(code=1)
+
+                expires_at_str = session_mod.format_utc_iso(expires_dt)
                 
-                # Save session with expiration
+                # Save session with authoritative expiration
                 s = session_mod.Session(
                     token=CallbackHandler.token,
                     principal=CallbackHandler.principal,
@@ -410,6 +428,8 @@ def _browser_login(
         console.print("[bold red]Authentication timeout (5 minutes)[/bold red]")
         raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except RuntimeError as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
         raise typer.Exit(code=1)
@@ -429,14 +449,64 @@ def login(
 
 
 @app.command("status")
-def status():
-    """Show auth status."""
+def status(
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="Skip live backend verification and inspect only the local session token",
+    ),
+):
+    """Show auth status, verifying live against the backend unless --offline is set."""
+    had_session_file = session_mod.has_stored_session_file()
     s = session_mod.load_session()
     if not s:
+        if had_session_file:
+            console.print(
+                "Not logged in (session expired — run 'flair auth login')",
+                style="red",
+            )
+            raise typer.Exit(code=2)
         console.print("Not logged in", style="yellow")
         raise typer.Exit(code=0)
+
     principal = s.principal or s.wallet_address
-    console.print(f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at})", style="green")
+    if offline:
+        console.print(
+            f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}) [yellow](offline check only)[/yellow]",
+            style="green",
+        )
+        return
+
+    try:
+        with _client_with_auth() as client:
+            resp = client.get("/auth/identities", timeout=5.0)
+        if resp.status_code == 401:
+            session_mod.clear_session()
+            console.print(
+                "Not logged in (session expired or rejected by backend — run 'flair auth login')",
+                style="red",
+            )
+            raise typer.Exit(code=2)
+        if 200 <= resp.status_code < 300:
+            console.print(
+                f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}, verified with backend)",
+                style="green",
+            )
+            return
+        # Non-401 server errors (e.g. 5xx wake-up/outage): keep valid local session and warn
+        console.print(
+            f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}) "
+            f"[yellow](offline — backend returned HTTP {resp.status_code})[/yellow]",
+            style="green",
+        )
+    except typer.Exit:
+        raise
+    except (httpx.RequestError, httpx.TimeoutException):
+        console.print(
+            f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}) "
+            "[yellow](offline — could not verify with backend)[/yellow]",
+            style="green",
+        )
 
 
 @app.command("logout")

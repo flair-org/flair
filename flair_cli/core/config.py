@@ -26,11 +26,28 @@ ALLOWED_BASE_MODEL_EXTENSIONS = [
 ]
 
 
+# Canonical default Auth Session fallback lifetime in minutes (30 min = 1800s),
+# aligned with flairhub-backend config.auth.sessionExpirySeconds.
+# Used strictly as a fallback when a token has no embedded expiration claim.
+DEFAULT_SESSION_TIMEOUT_MINUTES = 30
+
+
 class FlairConfig(BaseModel):
     api_base_url: Optional[str] = "https://flair-test-backend.onrender.com/"
     auth_url: Optional[str] = "https://flairhub-frontend.netlify.app/signin"
-    # Session timeout in hours (default 7 days)
-    session_timeout_hours: Optional[int] = 168
+    # Fallback session timeout in minutes for opaque/non-JWT tokens (default 30 min)
+    session_timeout_minutes: Optional[int] = DEFAULT_SESSION_TIMEOUT_MINUTES
+    # Legacy fallback in hours retained for backwards compatibility with older config.yaml files
+    session_timeout_hours: Optional[float] = None
+
+
+def get_fallback_session_timeout_minutes(cfg: FlairConfig) -> int:
+    """Resolve positive fallback timeout in minutes for opaque tokens without embedded exp."""
+    if cfg.session_timeout_minutes is not None and cfg.session_timeout_minutes > 0:
+        return int(cfg.session_timeout_minutes)
+    if cfg.session_timeout_hours is not None and cfg.session_timeout_hours > 0:
+        return max(1, int(round(float(cfg.session_timeout_hours) * 60)))
+    return DEFAULT_SESSION_TIMEOUT_MINUTES
 
 def get_config_dir() -> Path:
     """Resolve config directory from FLAIR_CONFIG_DIR / FLAIR_HOME or ~/.flair."""
@@ -90,4 +107,4 @@ def save_config(cfg: FlairConfig):
     config_path = get_config_path()
     config_dir.mkdir(parents=True, exist_ok=True)
     with open(config_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg.model_dump(exclude_none=True), f, default_flow_style=False)
+        yaml.safe_dump(cfg.model_dump(exclude_none=True), f, default_flow_style=False)

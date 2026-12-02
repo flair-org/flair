@@ -17,6 +17,7 @@ from rich.console import Console
 import typer
 
 from ...api.utils import _base_url
+from ...core.session import clear_session
 
 console = Console()
 
@@ -479,6 +480,10 @@ def handle_cli_exception(
 
     if isinstance(exc, httpx.HTTPStatusError):
         status_code = exc.response.status_code
+        if status_code == 401:
+            # Automatically purge stale local session on 401 so `flair auth login` works without --force.
+            # Never clear on 403 (RBAC permission denial for a validly authenticated user).
+            clear_session()
         response_data = None
         try:
             if exc.response.content:

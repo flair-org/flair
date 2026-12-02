@@ -36,8 +36,22 @@ def view():
     auth_source = "env" if os.environ.get("FLAIR_AUTH_URL") else ("config" if config_mod.CONFIG_PATH.exists() else "default")
     table.add_row("auth_url", auth, f"[dim]({auth_source})[/dim]")
     
-    session_timeout = cfg.session_timeout_hours or 168
-    table.add_row("session_timeout_hours", str(session_timeout), "config")
+    timeout_minutes = config_mod.get_fallback_session_timeout_minutes(cfg)
+    table.add_row(
+        "session_timeout_minutes",
+        f"{timeout_minutes} (fallback for non-JWT tokens)",
+        "config",
+    )
+    hours_display = (
+        cfg.session_timeout_hours
+        if cfg.session_timeout_hours is not None
+        else round(timeout_minutes / 60, 2)
+    )
+    table.add_row(
+        "session_timeout_hours",
+        f"{hours_display} (legacy alias, fallback for non-JWT tokens)",
+        "config",
+    )
     
     console.print(table)
     console.print(f"\n[dim]Config file: {config_mod.CONFIG_PATH}[/dim]")
@@ -57,7 +71,14 @@ def reset():
 def set_config(
     api_base_url: str = typer.Option(None, help="Backend API base URL"),
     auth_url: str = typer.Option(None, help="Auth frontend URL"),
-    session_timeout_hours: int = typer.Option(None, help="Session timeout in hours (default: 168)")
+    session_timeout_minutes: int = typer.Option(
+        None,
+        help="Fallback session timeout in minutes for opaque/non-JWT tokens (default: 30)",
+    ),
+    session_timeout_hours: float = typer.Option(
+        None,
+        help="Legacy alias: fallback session timeout in hours for opaque/non-JWT tokens",
+    ),
 ):
     """Set configuration values in ~/.flair/config.yaml.
     
@@ -68,7 +89,7 @@ def set_config(
       export FLAIR_AUTH_URL=https://auth.example.com
     
     Example:
-      flair config set --auth-url https://auth.myorg.com --session-timeout-hours 48
+      flair config set --auth-url https://auth.myorg.com --session-timeout-minutes 30
     """
     cfg = config_mod.load_config()
     changed = False
@@ -83,8 +104,21 @@ def set_config(
         console.print(f"✓ Set auth_url = {auth_url}", style="green")
         changed = True
     
+    if session_timeout_minutes is not None:
+        if session_timeout_minutes <= 0:
+            console.print("[red]session_timeout_minutes must be a positive integer.[/red]")
+            raise typer.Exit(code=1)
+        cfg.session_timeout_minutes = session_timeout_minutes
+        cfg.session_timeout_hours = None
+        console.print(f"✓ Set session_timeout_minutes = {session_timeout_minutes}", style="green")
+        changed = True
+    
     if session_timeout_hours is not None:
+        if session_timeout_hours <= 0:
+            console.print("[red]session_timeout_hours must be greater than 0.[/red]")
+            raise typer.Exit(code=1)
         cfg.session_timeout_hours = session_timeout_hours
+        cfg.session_timeout_minutes = max(1, int(round(session_timeout_hours * 60)))
         console.print(f"✓ Set session_timeout_hours = {session_timeout_hours}", style="green")
         changed = True
     

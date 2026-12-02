@@ -109,7 +109,7 @@ flair auth login --auth-url https://auth.example.com/login
 
 The shared authentication URL can also be configured with the `FLAIR_AUTH_URL` environment variable or with `flair config set --auth-url <url>`. It should point to the frontend `/signin` route.
 
-`flair auth status` displays the logged-in principal and session expiration. `flair auth logout` clears the locally cached session token.
+`flair auth status` displays the logged-in principal and authoritative token expiration (derived from the Session Token's `exp` claim), verifying live against the backend with graceful offline fallback (or pass `--offline` for a local-only check). If a session is expired or rejected with HTTP `401`, the stale local session is cleared automatically so `flair auth login` works without `--force`. `flair auth logout` clears the locally cached session token.
 
 ### Authentication callback flow
 
@@ -165,8 +165,10 @@ flair config view
 Set configuration values:
 
 ```powershell
-flair config set --api-base-url https://api.example.com --auth-url https://frontend.example.com/signin --session-timeout-hours 168
+flair config set --api-base-url https://api.example.com --auth-url https://frontend.example.com/signin --session-timeout-minutes 30
 ```
+
+> Note: `session_timeout_minutes` (default `30`, matching FlairHub's `1800s` default) is used strictly as a fallback for opaque/non-JWT tokens; JWT Auth Sessions always honor the token's embedded `exp` claim. `--session-timeout-hours` remains supported as a legacy alias.
 
 Reset only `config.yaml` to the built-in defaults:
 
