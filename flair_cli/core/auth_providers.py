@@ -1,5 +1,9 @@
 """
-Pluggable CLI authentication providers and SSH Key Challenge-Response flow.
+Pluggable CLI authentication providers:
+- SSH Key Challenge-Response (`auth_method == "ssh"`)
+- Local Credential username/email + password with rotating Refresh Tokens (`auth_method == "password"`)
+- Browser OAuth / Wallet / Local callback (`auth_method == "browser"`)
+- Reserved HTTPS Personal Access Token seam (`auth_method == "pat"`, `FLAIR_TOKEN=flair_pat_...`)
 
 Domain Separation Contract (`flair-ssh-auth-v1`):
 Each machine uses one unified `ssh-ed25519` SSH Auth Key for both CLI
@@ -15,12 +19,6 @@ MUST be signed over the exact newline-delimited payload prefixed with
     issuedAt:<iso-utc>
     expiresAt:<iso-utc>
     audience:flairhub-cli
-
-Extensibility Seam (Future HTTPS PATs):
-`AuthProvider` defines the common credential interface (`browser`, `ssh`, and
-reserved `pat` / `FLAIR_TOKEN` prefixed with `flair_pat_`) so HTTPS Personal
-Access Tokens can be inserted later without rewriting CLI commands or session
-plumbing.
 """
 from __future__ import annotations
 
@@ -60,6 +58,73 @@ class SshKeyRevokedError(SshAuthError):
 
 class SshKeyPassphraseRequiredError(SshAuthError):
     """Raised when an encrypted SSH key cannot be unlocked in a non-interactive shell."""
+
+
+class PasswordAuthError(RuntimeError):
+    """Base error for Local Credential (username/email + password) authentication failures."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "LOCAL_AUTH_ERROR",
+        retry_after_seconds: Optional[int] = None,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.retry_after_seconds = retry_after_seconds
+
+
+class InvalidCredentialsError(PasswordAuthError):
+    """Raised when username/email or password is rejected (HTTP 401 INVALID_CREDENTIALS)."""
+
+    def __init__(self, message: str = "Invalid username/email or password."):
+        super().__init__(message, code="INVALID_CREDENTIALS")
+
+
+class EmailNotVerifiedError(PasswordAuthError):
+    """Raised when the account's email address has not been verified yet (HTTP 403 EMAIL_NOT_VERIFIED)."""
+
+    def __init__(self, message: str = "Please verify your email address before signing in."):
+        super().__init__(message, code="EMAIL_NOT_VERIFIED")
+
+
+class AccountLockedError(PasswordAuthError):
+    """Raised when the account is temporarily locked due to repeated failed sign-in attempts (HTTP 423)."""
+
+    def __init__(
+        self,
+        message: str = "Account is temporarily locked due to too many failed sign-in attempts.",
+        *,
+        retry_after_seconds: Optional[int] = None,
+    ):
+        super().__init__(message, code="ACCOUNT_LOCKED", retry_after_seconds=retry_after_seconds)
+
+
+class RateLimitedError(PasswordAuthError):
+    """Raised when the backend rate-limits authentication requests (HTTP 429)."""
+
+    def __init__(
+        self,
+        message: str = "Too many authentication attempts. Please wait and try again.",
+        *,
+        retry_after_seconds: Optional[int] = None,
+    ):
+        super().__init__(message, code="RATE_LIMITED", retry_after_seconds=retry_after_seconds)
+
+
+class RefreshTokenRevokedError(PasswordAuthError):
+    """Raised when a single-use Refresh Token is expired, revoked, or triggered reuse detection."""
+
+    def __init__(
+        self,
+        message: str = "Refresh token is invalid or expired. Please sign in again.",
+        *,
+        code: str = "INVALID_REFRESH_TOKEN",
+        reused: bool = False,
+    ):
+        super().__init__(message, code=code)
+        self.reused = reused
 
 
 class AuthProvider(Protocol):
@@ -318,7 +383,11 @@ def authenticate_with_ssh_key(
     ssh_fingerprint = verify_data.get("sshFingerprint") or ssh_principal
 
     fallback_minutes = config_mod.get_fallback_cli_ssh_session_timeout_minutes(cfg)
-    expires_dt, _ = session_mod.resolve_session_expiry(token, fallback_minutes=fallback_minutes)
+    expires_dt, _ = session_mod.resolve_session_expiry(
+        token,
+        fallback_minutes=fallback_minutes,
+        auth_method="ssh",
+    )
     expires_at_iso = session_mod.format_utc_iso(expires_dt)
 
     new_session = session_mod.Session(
@@ -335,19 +404,249 @@ def authenticate_with_ssh_key(
     return new_session
 
 
-def _extract_error_message(response: httpx.Response) -> Optional[str]:
+def _extract_error_details(response: httpx.Response) -> tuple[Optional[str], Optional[str], Optional[int]]:
+    """Extract (code, message, retry_after_seconds) from a backend JSON error response."""
+    code: Optional[str] = None
+    message: Optional[str] = None
+    retry_after: Optional[int] = None
+
     try:
         data = response.json()
         if isinstance(data, dict):
+            raw_code = data.get("code")
             err = data.get("error")
             if isinstance(err, dict):
-                return err.get("message")
-            if isinstance(err, str):
-                return err
-            return data.get("message")
+                code = str(err.get("code") or raw_code or "") or None
+                message = err.get("message")
+            elif isinstance(err, str):
+                code = str(raw_code or "") or None
+                message = err
+            else:
+                code = str(raw_code or "") or None
+                message = data.get("message")
+
+            raw_retry = data.get("retryAfterSeconds")
+            if isinstance(raw_retry, (int, float)) and raw_retry > 0:
+                retry_after = int(raw_retry)
     except Exception:
-        return None
-    return None
+        pass
+
+    if retry_after is None:
+        header_retry = response.headers.get("Retry-After")
+        if header_retry and header_retry.strip().isdigit():
+            parsed = int(header_retry.strip())
+            if parsed > 0:
+                retry_after = parsed
+
+    return code, message, retry_after
+
+
+def _extract_error_message(response: httpx.Response) -> Optional[str]:
+    _code, message, _retry = _extract_error_details(response)
+    return message
+
+
+def _build_password_session_from_response(
+    data: dict,
+    cfg: config_mod.FlairConfig,
+) -> session_mod.Session:
+    token = str(data.get("sessionToken") or "").strip()
+    if not token:
+        raise PasswordAuthError(
+            "Malformed authentication response from FlairHub backend (missing sessionToken).",
+            code="MALFORMED_RESPONSE",
+        )
+
+    refresh_token = data.get("refreshToken")
+    refresh_expires_at = data.get("refreshExpiresAt")
+    principal = data.get("principal")
+    wallet_address = data.get("walletAddress")
+    user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+    username = user_obj.get("username") if isinstance(user_obj, dict) else None
+    email = user_obj.get("email") if isinstance(user_obj, dict) else None
+
+    fallback_minutes = config_mod.get_fallback_cli_password_session_timeout_minutes(cfg)
+    expires_dt, _ = session_mod.resolve_session_expiry(
+        token,
+        fallback_minutes=fallback_minutes,
+        auth_method="password",
+    )
+    expires_at_iso = session_mod.format_utc_iso(expires_dt)
+
+    return session_mod.Session(
+        token=token,
+        principal=principal,
+        wallet_address=wallet_address,
+        expires_at=expires_at_iso,
+        auth_method="password",
+        refresh_token=str(refresh_token) if refresh_token else None,
+        refresh_expires_at=str(refresh_expires_at) if refresh_expires_at else None,
+        username=str(username) if username else None,
+        email=str(email) if email else None,
+    )
+
+
+def authenticate_with_password(
+    identifier: str,
+    password: str,
+    base_url: Optional[str] = None,
+    save: bool = True,
+) -> session_mod.Session:
+    """Authenticate via Local Credential (`POST /auth/signin/password`) and save rotating Refresh Token."""
+    clean_identifier = (identifier or "").strip()
+    if not clean_identifier or not password:
+        raise PasswordAuthError(
+            "Username (or email) and password are required.",
+            code="CREDENTIALS_REQUIRED",
+        )
+
+    cfg = config_mod.load_config()
+    api_base = _resolve_api_base_url(base_url)
+    timeout = _resolve_timeout()
+
+    with httpx.Client(base_url=api_base, timeout=timeout) as client:
+        resp = client.post(
+            "/auth/signin/password",
+            json={"identifier": clean_identifier, "password": password},
+        )
+
+        if resp.status_code == 401:
+            code, detail, _ = _extract_error_details(resp)
+            raise InvalidCredentialsError(detail or "Invalid username/email or password.")
+        if resp.status_code == 403:
+            code, detail, _ = _extract_error_details(resp)
+            if code == "EMAIL_NOT_VERIFIED":
+                raise EmailNotVerifiedError(detail or "Please verify your email address before signing in.")
+            raise PasswordAuthError(
+                detail or "Sign-in forbidden.",
+                code=code or "FORBIDDEN",
+            )
+        if resp.status_code == 423:
+            _code, detail, retry_after = _extract_error_details(resp)
+            raise AccountLockedError(
+                detail or "Account is temporarily locked due to too many failed sign-in attempts.",
+                retry_after_seconds=retry_after,
+            )
+        if resp.status_code == 429:
+            _code, detail, retry_after = _extract_error_details(resp)
+            raise RateLimitedError(
+                detail or "Too many sign-in attempts. Please wait a minute and try again.",
+                retry_after_seconds=retry_after,
+            )
+        if resp.status_code == 400:
+            code, detail, _ = _extract_error_details(resp)
+            raise PasswordAuthError(
+                detail or "Invalid sign-in request.",
+                code=code or "BAD_REQUEST",
+            )
+
+        resp.raise_for_status()
+        body = resp.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            raise PasswordAuthError(
+                "Malformed sign-in response from FlairHub backend.",
+                code="MALFORMED_RESPONSE",
+            )
+
+    new_session = _build_password_session_from_response(data, cfg)
+    if save:
+        session_mod.save_session(new_session)
+    return new_session
+
+
+def refresh_password_session(
+    current: session_mod.Session,
+    base_url: Optional[str] = None,
+    save: bool = True,
+) -> session_mod.Session:
+    """Rotate a single-use Refresh Token (`POST /auth/refresh`) under an inter-process lock.
+
+    Re-reads the latest stored session after acquiring the lock so concurrent CLI
+    commands reuse an already-rotated token instead of tripping backend
+    REFRESH_TOKEN_REUSED family revocation.
+    """
+    cfg = config_mod.load_config()
+    api_base = _resolve_api_base_url(base_url)
+    timeout = _resolve_timeout()
+
+    with session_mod.session_refresh_lock():
+        latest = session_mod.load_session_raw()
+        if latest is not None and latest.auth_method == "password":
+            # If another concurrent process already rotated while we waited for the lock,
+            # adopt its freshly issued Session Token without re-sending the stale Refresh Token.
+            if latest.token != current.token:
+                expired, canonical_exp = session_mod._is_session_token_expired(latest)
+                if not expired:
+                    if canonical_exp:
+                        latest.expires_at = canonical_exp
+                    return latest
+            active_refresh = latest.refresh_token
+        else:
+            active_refresh = current.refresh_token
+
+        if not active_refresh:
+            session_mod.clear_session()
+            raise RefreshTokenRevokedError(
+                "No refresh token available. Please sign in again.",
+                code="REFRESH_TOKEN_REQUIRED",
+                reused=False,
+            )
+
+        with httpx.Client(base_url=api_base, timeout=timeout) as client:
+            resp = client.post("/auth/refresh", json={"refreshToken": active_refresh})
+
+        if resp.status_code == 401:
+            code, detail, _ = _extract_error_details(resp)
+            err_code = code or "INVALID_REFRESH_TOKEN"
+            reused = err_code == "REFRESH_TOKEN_REUSED"
+            session_mod.clear_session()
+            raise RefreshTokenRevokedError(
+                detail or (
+                    "Refresh token reuse detected. Session family revoked; please sign in again."
+                    if reused
+                    else "Refresh token is invalid or expired. Please sign in again."
+                ),
+                code=err_code,
+                reused=reused,
+            )
+        if resp.status_code == 429:
+            _code, detail, retry_after = _extract_error_details(resp)
+            raise RateLimitedError(
+                detail or "Too many token refresh requests. Please slow down.",
+                retry_after_seconds=retry_after,
+            )
+
+        resp.raise_for_status()
+        body = resp.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            raise PasswordAuthError(
+                "Malformed refresh response from FlairHub backend.",
+                code="MALFORMED_RESPONSE",
+            )
+
+        rotated = _build_password_session_from_response(data, cfg)
+        if save:
+            session_mod.save_session(rotated)
+        return rotated
+
+
+def revoke_password_session(
+    refresh_token: str,
+    base_url: Optional[str] = None,
+    timeout: float = 5.0,
+) -> bool:
+    """Best-effort server-side revocation of ONLY this device's Refresh Token family (`POST /auth/logout`)."""
+    if not refresh_token:
+        return True
+    api_base = _resolve_api_base_url(base_url)
+    try:
+        with httpx.Client(base_url=api_base, timeout=timeout) as client:
+            resp = client.post("/auth/logout", json={"refreshToken": refresh_token})
+            return 200 <= resp.status_code < 300
+    except Exception:
+        return False
 
 
 class BrowserAuthProvider:
@@ -374,6 +673,22 @@ class SshAuthProvider:
         return authenticate_with_ssh_key(key_path=key_path, save=True)
 
 
+class PasswordAuthProvider:
+    name = "password"
+
+    def can_auto_renew(self, current: Optional[session_mod.Session]) -> bool:
+        return bool(
+            current is not None
+            and current.auth_method == "password"
+            and session_mod.is_refresh_token_valid(current)
+        )
+
+    def renew(self, current: session_mod.Session) -> Optional[session_mod.Session]:
+        if not self.can_auto_renew(current):
+            return None
+        return refresh_password_session(current, save=True)
+
+
 class PatAuthProvider:
     """Extension seam for future HTTPS Personal Access Tokens (`flair_pat_...`)."""
 
@@ -389,6 +704,7 @@ class PatAuthProvider:
 AUTH_PROVIDERS: dict[str, AuthProvider] = {
     "browser": BrowserAuthProvider(),
     "ssh": SshAuthProvider(),
+    "password": PasswordAuthProvider(),
     "pat": PatAuthProvider(),
 }
 
@@ -397,12 +713,17 @@ def get_auth_provider(auth_method: Optional[str]) -> AuthProvider:
     return AUTH_PROVIDERS.get((auth_method or "browser").lower(), AUTH_PROVIDERS["browser"])
 
 
-def renew_ssh_session(current: session_mod.Session) -> Optional[session_mod.Session]:
-    """Attempt silent renewal for an SSH-bound Session; raises SshKeyRevokedError if revoked."""
+def renew_session(current: session_mod.Session) -> Optional[session_mod.Session]:
+    """Attempt silent renewal via the session's bound AuthProvider (`ssh` or `password`)."""
     provider = get_auth_provider(current.auth_method)
     if not provider.can_auto_renew(current):
         return None
     return provider.renew(current)
+
+
+def renew_ssh_session(current: session_mod.Session) -> Optional[session_mod.Session]:
+    """Attempt silent renewal for an SSH-bound Session; raises SshKeyRevokedError if revoked."""
+    return renew_session(current)
 
 
 def resolve_env_pat_token() -> Optional[str]:

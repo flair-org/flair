@@ -48,9 +48,9 @@ pip install -e .
 
 - [Installation](#installation)
 - [Authentication](#authentication)
-   - [How `flair auth login` works (SSH auto-detection)](#how-flair-auth-login-works-ssh-auto-detection)
+   - [Authentication Pathways (`flair auth login`)](#authentication-pathways-flair-auth-login)
    - [Session Status & Strict Logout Semantics](#session-status--strict-logout-semantics)
-   - [SSH Setup (Long-Term CLI Auth & Commit Signing)](#ssh-setup-long-term-cli-auth--commit-signing)
+   - [SSH Setup (Optional Long-Term SSH Auth & Ed25519 Commit Signing)](#ssh-setup-optional-long-term-ssh-auth--ed25519-commit-signing)
 - [Configuration](#configuration)
 - [Repository Commands](#repository-commands)
    - [Create sample model files](#create-sample-model-files)
@@ -93,7 +93,7 @@ pip install -e .
 
 ## Authentication
 
-Flair CLI supports **long-term SSH Key Challenge-Response authentication** (similar to Git over SSH) alongside initial browser onboarding via Google OAuth2 or Phantom Solana wallet. The Flair web frontend continues using standard 30-minute stateless REST authentication unchanged.
+Flair CLI supports three independent, complete authentication pathways — **Browser sign-in** (OAuth, Solana Wallet, or Local Credential via `flair_frontend`), **Direct Local Credential sign-in** (`--username` / `--password` with rotating Refresh Tokens), and **SSH Key Challenge-Response** (`--ssh`). Every pathway supports the full CLI workflow including `flair push` (commits use Ed25519 SSH signing when a registered local SSH key is present, and session-authenticated attestation otherwise; see [ADR 0008](docs/adr/0008-local-credential-cli-auth-and-login-refactor.md) and [ADR 0009](docs/adr/0009-optional-ssh-commit-attestation.md)).
 
 ```bash
 flair auth login
@@ -101,20 +101,22 @@ flair auth status
 flair auth logout
 ```
 
-### How `flair auth login` works (SSH auto-detection)
+### Authentication Pathways (`flair auth login`)
 
-- **`flair auth login` automatically detects a local Flair SSH Auth Key** (resolved in order: `--key-path` → `FLAIR_SSH_KEY_PATH` → `ssh_key_path` in `~/.flair/config.yaml` → `~/.ssh/id_ed25519_flair`).
-- When a registered Flair SSH Auth Key is found locally, `flair auth login` signs a single-use backend challenge (`POST /auth/ssh/challenge` → `POST /auth/ssh/verify`) and binds `~/.flair/session.json` with `auth_method: "ssh"` — **without opening a browser**.
-- SSH-authenticated sessions mint short-lived **15-minute** canonical Session Tokens (`CLI_SSH_JWT_EXPIRES_IN_SECONDS=900` on `flairhub-backend`, aligned with `cli_ssh_session_timeout_minutes: 15` in Flair CLI) that **auto-renew transparently** whenever they expire or receive a mid-flight `401`.
-- If no local Flair SSH key exists (or if the local key is not registered on FlairHub yet), `flair auth login` falls back to the shared browser `/signin` page (Google OAuth2 or Phantom wallet).
+- **Browser Sign-In (default)**: `flair auth login` always opens the FlairHub frontend `/signin` page, where you can choose OAuth, Solana Wallet, or Local Credential. It issues a short-lived Session Token (`auth_method: "browser"`).
+- **Local Credential (terminal)**: `flair auth login --username <user_or_email>` (or `--local`) authenticates directly against `POST /auth/signin/password` without opening a browser. It mints a 15-minute access Session Token plus a single-use rotating **Refresh Token** (`auth_method: "password"`) that auto-refreshes transparently under an inter-process lock.
+- **SSH Key Challenge-Response**: `flair auth login --ssh` authenticates using a registered local Ed25519 **SSH Auth Key** (`--key-path` → `FLAIR_SSH_KEY_PATH` → `config.ssh_key_path` → `~/.ssh/id_ed25519_flair`), minting auto-renewing 15-minute Session Tokens (`auth_method: "ssh"`).
 
 ```bash
-flair auth login                 # Auto-detects local Flair SSH key; falls back to browser
-flair auth login --ssh           # Require SSH challenge-response authentication
-flair auth login --browser       # Force browser sign-in even if a local SSH key exists
-flair auth login --force         # Force re-authentication even if a valid session exists
-flair auth login --no-browser    # Print the shared browser login URL instead of opening it
-flair auth login --key-path ~/.ssh/id_ed25519_flair
+flair auth login                                       # Default: browser sign-in (OAuth, Wallet, or Local)
+flair auth login --no-browser                          # Print browser login URL instead of opening it
+flair auth login --username alice_ml                   # Local Credential (masked interactive password prompt)
+flair auth login -u alice@example.com -p "<password>"  # Direct Local Credential login
+echo "<password>" | flair auth login -u alice_ml --password-stdin  # Safe non-interactive stdin login
+flair auth login --local                               # Prompt interactively for both username/email and password
+flair auth login --ssh                                 # SSH challenge-response authentication
+flair auth login --ssh --key-path ~/.ssh/id_ed25519_flair
+flair auth login --force                               # Force re-authentication even if already logged in
 flair auth login --auth-url https://auth.example.com/signin
 ```
 
@@ -122,18 +124,18 @@ The shared authentication URL can also be configured with the `FLAIR_AUTH_URL` e
 
 ### Session Status & Strict Logout Semantics
 
-- `flair auth status` displays the active authentication method (`ssh (auto-renew)` or `browser`), canonical principal, SSH fingerprint (when applicable), and authoritative token expiration derived from the JWT `exp` claim. It verifies live against `GET /auth/identities` with graceful offline fallback (or pass `--offline` for a local-only check).
-- **`flair auth logout` deletes `~/.flair/session.json` and genuinely logs you out.** Subsequent commands (`flair auth status`, `flair push`, etc.) will **never** silently auto-authenticate via SSH after `flair auth logout` or after a browser session expires — run `flair auth login` to re-authenticate.
-- If a registered SSH Auth Key is revoked on FlairHub (`flair auth ssh revoke`), future renewals and commit signatures are rejected immediately with HTTP `401`, and the CLI clears `session.json` automatically without retrying.
+- `flair auth status` displays your identity (`username` + canonical `Principal`), active auth method (`password (auto-refresh)`, `ssh (auto-renew)`, or `browser`), and authoritative token expiration derived from the JWT `exp` claim. It verifies live against `GET /auth/identities` with graceful offline fallback (or pass `--offline` for a local-only check).
+- **`flair auth logout` revokes only this machine's session and deletes `~/.flair/session.json`.** For `password` sessions, it calls `POST /auth/logout` (best-effort) to invalidate this device's Refresh Token family before clearing local state; cross-device session revocation (`POST /auth/logout-all`) and account credential management live strictly in FlairHub web account settings.
+- Subsequent commands (`flair auth status`, `flair push`, etc.) will **never** silently auto-authenticate after `flair auth logout` or after a browser session expires.
+- If a Refresh Token family is revoked or flagged for token reuse (`REFRESH_TOKEN_REUSED`), or a registered SSH Auth Key is revoked, the CLI clears `session.json` immediately and surfaces the exact error code.
 
-### Authentication callback flow (initial onboarding / browser login)
+### Authentication callback flow (browser login)
 
 1. The CLI starts a temporary local callback server and opens the shared `/signin` page with a `cli_redirect` query parameter.
-2. The frontend completes Google OAuth2 or Phantom wallet sign-in and redirects back to the CLI callback URL.
-3. The CLI stores the returned 30-minute Session Token and principal in `~/.flair/session.json` (`auth_method: "browser"`).
-4. Run `flair auth ssh setup` once to register an **SSH Auth Key** and upgrade to long-term CLI authentication.
+2. The frontend completes OAuth, Solana Wallet, or Local Credential sign-in and redirects back to the CLI callback URL with `sessionToken` and `principal` (plus optional `username`, never passing a `refreshToken` in URL query parameters).
+3. The CLI stores the returned Session Token and principal in `~/.flair/session.json` (`auth_method: "browser"`).
 
-### SSH Setup (Long-Term CLI Auth & Commit Signing)
+### SSH Setup (Optional Long-Term SSH Auth & Ed25519 Commit Signing)
 
 Flair uses **one unified Ed25519 SSH Auth Key per machine** (`~/.ssh/id_ed25519_flair`) for both long-term CLI authentication and verifiable commit signing.
 

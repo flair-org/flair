@@ -28,7 +28,7 @@ app = typer.Typer(help="Flair - versioning Machine Learning models")
 console = Console()
 
 # Mount subcommands
-app.add_typer(auth.app, name="auth", help="Browser authentication and SSH setup")
+app.add_typer(auth.app, name="auth", help="Authentication (browser, local credential, and SSH setup)")
 app.add_typer(config.app, name="config", help="Configuration management")
 app.add_typer(remote.app, name="remote", help="Manage remote repository connections")
 app.add_typer(basemodel.app, name="basemodel", help="Manage base models")

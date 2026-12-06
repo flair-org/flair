@@ -1,20 +1,27 @@
 """
-Auth commands (SSH challenge-response long-term CLI auth, browser onboarding/fallback,
-and SSH Auth Key lifecycle management).
+Auth commands (Browser OAuth/Wallet/Local callback, CLI Local Credential username/password
+with rotating Refresh Tokens, SSH challenge-response, and SSH Auth Key management).
 
-Design:
-- Primary CLI auth: SSH Key Challenge-Response (`POST /auth/ssh/challenge` ->
-  `flair-ssh-auth-v1` Ed25519 sign -> `POST /auth/ssh/verify`), minting short-lived
-  15-minute canonical Session Tokens that auto-renew transparently while `session.json`
-  has `auth_method == "ssh"`.
-- Initial onboarding / fallback: Browser sign-in via local callback server (Google OAuth2
-  or Solana wallet), issuing a 30-minute Session Token (`auth_method == "browser"`).
-- Strict logout invariant: `flair auth logout` removes `~/.flair/session.json`; subsequent
-  commands NEVER silently auto-authenticate when logged out or when a browser session expires.
+Design (ADR 0007, ADR 0008):
+- Default CLI login (`flair auth login`): Browser sign-in via local callback server
+  (OAuth, Solana Wallet, or Local Credential in FlairHub UI), issuing a short-lived
+  Session Token (`auth_method == "browser"`).
+- Direct Local Credential login (`flair auth login --username <id> [--password <pw>]` /
+  `--local`): Authenticates directly via `POST /auth/signin/password`, minting a 15-minute
+  HS256 Session Token + rotating Refresh Token (`auth_method == "password"`) that
+  auto-refreshes transparently under an inter-process lock.
+- Explicit SSH CLI login (`flair auth login --ssh`): SSH Key Challenge-Response
+  (`POST /auth/ssh/challenge` -> `flair-ssh-auth-v1` Ed25519 sign -> `POST /auth/ssh/verify`),
+  minting auto-renewing 15-minute Session Tokens (`auth_method == "ssh"`).
+- Strict logout invariant: `flair auth logout` revokes only the current machine's Refresh
+  Token family (best-effort for password sessions) and deletes local `session.json`.
+  Subsequent commands NEVER silently auto-authenticate when logged out or when a browser
+  session expires.
 """
 from __future__ import annotations
 from typing import Optional
 import html as html_mod
+import sys
 import httpx
 import typer
 from rich.console import Console
@@ -182,6 +189,16 @@ def ssh_setup(
     if registered_key.get("fingerprint"):
         console.print(f"[dim]Backend fingerprint:[/dim] {registered_key.get('fingerprint')}")
 
+    # Preserve active Local Credential (password) sessions instead of silently switching to SSH auth;
+    # users can opt into SSH login explicitly via `flair auth login --ssh`.
+    existing_raw_session = session_mod.load_session_raw()
+    if existing_raw_session and existing_raw_session.auth_method == "password":
+        console.print(
+            "[dim]Active Local Credential session preserved (SSH key registered for commit signing). "
+            "Run 'flair auth login --ssh' if you also want to switch CLI authentication to SSH.[/dim]"
+        )
+        return
+
     # Immediately bind the local CLI session to SSH auto-renewal when possible
     # (unencrypted keys bind silently; encrypted keys bind seamlessly once loaded in ssh-agent).
     try:
@@ -202,7 +219,7 @@ def ssh_setup(
     except Exception:
         console.print(
             "[dim]Next:[/dim] run 'flair auth ssh env' to load your key into ssh-agent, "
-            "or 'flair auth login' to switch to long-term SSH authentication."
+            "or 'flair auth login --ssh' to switch to long-term SSH authentication."
         )
 
 
@@ -379,12 +396,13 @@ def ssh_status():
 
 
 class CallbackHandler(BaseHTTPRequestHandler):
-    """HTTP handler for the OAuth2 callback endpoint."""
+    """HTTP handler for the browser authentication callback endpoint."""
     
     # Class variables to store the received token
     token = None
     principal = None
     wallet = None
+    username = None
     error = None
     
     def do_GET(self):
@@ -392,10 +410,12 @@ class CallbackHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         query_params = parse_qs(parsed.query)
         
-        # Google returns sessionToken/principal; wallet auth returns token/wallet.
+        # OAuth and Local Credential return sessionToken/principal; wallet auth returns token/wallet.
+        # Security invariant (ADR 0008): never accept refreshToken over localhost URL query params.
         token_list = query_params.get('sessionToken', []) or query_params.get('token', [])
         principal_list = query_params.get('principal', [])
         wallet_list = query_params.get('wallet', [])
+        username_list = query_params.get('username', [])
         error_list = query_params.get('error', [])
         
         if error_list:
@@ -412,12 +432,13 @@ class CallbackHandler(BaseHTTPRequestHandler):
             CallbackHandler.token = token_list[0]
             CallbackHandler.principal = identity_list[0]
             CallbackHandler.wallet = wallet_list[0] if wallet_list else None
+            CallbackHandler.username = username_list[0] if username_list else None
             self._send_response(
                 "Authentication successful",
                 "You are signed in to Flair. You can close this window and return to your terminal.",
             )
         else:
-            CallbackHandler.error = "Missing token or wallet in callback"
+            CallbackHandler.error = "Missing token or principal in callback"
             self._send_response(
                 "Authentication incomplete",
                 "The callback did not contain the required authentication details.",
@@ -531,6 +552,7 @@ def _browser_login(
         CallbackHandler.token = None
         CallbackHandler.principal = None
         CallbackHandler.wallet = None
+        CallbackHandler.username = None
         CallbackHandler.error = None
         
         # Start callback server to get a port
@@ -591,11 +613,14 @@ def _browser_login(
                     token=CallbackHandler.token,
                     principal=CallbackHandler.principal,
                     wallet_address=CallbackHandler.wallet,
+                    username=CallbackHandler.username,
                     expires_at=expires_at_str,
                     auth_method="browser",
                 )
                 session_mod.save_session(s)
                 console.print("✓ [bold green]Login successful[/bold green]")
+                if CallbackHandler.username:
+                    console.print(f"Username: [bold]{CallbackHandler.username}[/bold]")
                 console.print(f"Principal: [bold]{CallbackHandler.principal}[/bold]")
                 console.print(f"Auth method: [dim]browser[/dim]")
                 console.print(f"Session expires at: [dim]{expires_at_str}[/dim]")
@@ -676,40 +701,183 @@ def _ssh_login(
         handle_cli_exception(exc, context="SSH login", endpoint="/auth/ssh/verify", default_exit_code=2)
 
 
-@app.command("login")
-def login(
-    auth_url: str = typer.Option(None, "--auth-url", help="Shared authentication frontend URL"),
-    no_browser: bool = typer.Option(False, "--no-browser", help="Print the login URL instead of opening a browser"),
-    force: bool = typer.Option(False, "--force", help="Force re-authentication even if valid session exists"),
-    ssh: bool = typer.Option(False, "--ssh", help="Authenticate via local Flair SSH Auth Key challenge-response"),
-    browser: bool = typer.Option(False, "--browser", help="Force browser sign-in even if a local Flair SSH key exists"),
-    key_path: str = typer.Option(None, "--key-path", help="Explicit SSH private key path for SSH login"),
-):
-    """Authenticate with FlairHub.
+def _format_retry_duration(seconds: Optional[int]) -> Optional[str]:
+    if not seconds or seconds <= 0:
+        return None
+    mins, secs = divmod(int(seconds), 60)
+    if mins and secs:
+        return f"{mins}m {secs}s"
+    if mins:
+        return f"{mins} minute" if mins == 1 else f"{mins} minutes"
+    return f"{secs} second" if secs == 1 else f"{secs} seconds"
 
-    Automatically detects a local Flair SSH Auth Key (~/.ssh/id_ed25519_flair or
-    FLAIR_SSH_KEY_PATH / config.ssh_key_path) to sign in silently with long-term
-    auto-renewal. Falls back to browser sign-in (Google / Phantom wallet) when no
-    registered local SSH key is found, or when --browser is passed.
-    """
-    if ssh and browser:
-        console.print("[bold red]Cannot combine --ssh and --browser.[/bold red]")
+
+def _print_password_auth_error(exc: auth_providers_mod.PasswordAuthError) -> None:
+    """Print clear, structured, actionable diagnostics for Local Credential errors without leaking secrets."""
+    code = exc.code or "LOCAL_AUTH_ERROR"
+
+    if isinstance(exc, auth_providers_mod.InvalidCredentialsError):
+        console.print(f"[bold red]✗ Login failed [{code}]: Invalid username/email or password.[/bold red]")
+        console.print("[dim]Cause: The supplied username/email and password did not match an active Local Credential.[/dim]")
+        console.print("[yellow]Fix: Double-check your credentials, or reset your password on FlairHub.[/yellow]")
+        return
+
+    if isinstance(exc, auth_providers_mod.EmailNotVerifiedError):
+        console.print(f"[bold red]✗ Login failed [{code}]: Email address is not verified.[/bold red]")
+        console.print("[dim]Cause: FlairHub requires email verification before signing in with a Local Credential.[/dim]")
+        console.print("[yellow]Fix: Click the verification link sent to your email (or request a new one on FlairHub), then re-run 'flair auth login --username <user>'.[/yellow]")
+        return
+
+    if isinstance(exc, auth_providers_mod.AccountLockedError):
+        wait_str = _format_retry_duration(exc.retry_after_seconds)
+        wait_note = f" Try again in {wait_str}." if wait_str else ""
+        console.print(f"[bold red]✗ Login failed [{code}]: Account temporarily locked.[/bold red]")
+        console.print(f"[dim]Cause: Too many consecutive failed sign-in attempts.{wait_note}[/dim]")
+        fix_wait = f"Wait {wait_str} before retrying" if wait_str else "Wait for the lockout window to expire"
+        console.print(f"[yellow]Fix: {fix_wait}, or reset your password on FlairHub to unlock immediately.[/yellow]")
+        return
+
+    if isinstance(exc, auth_providers_mod.RateLimitedError):
+        wait_str = _format_retry_duration(exc.retry_after_seconds)
+        wait_note = f" Retry after {wait_str}." if wait_str else ""
+        console.print(f"[bold red]✗ Authentication throttled [{code}]: Too many requests.[/bold red]")
+        console.print(f"[dim]Cause: {exc}{wait_note}[/dim]")
+        console.print("[yellow]Fix: Wait a moment before retrying.[/yellow]")
+        return
+
+    if isinstance(exc, auth_providers_mod.RefreshTokenRevokedError):
+        if exc.reused:
+            console.print(f"[bold red]✗ Session revoked [{code}]: Refresh token reuse detected.[/bold red]")
+            console.print("[dim]Cause: A previously rotated Refresh Token was presented again, so FlairHub revoked the entire session family for security.[/dim]")
+            console.print("[yellow]Fix: Run 'flair auth login --username <user>' to establish a new session and review your FlairHub account security.[/yellow]")
+        else:
+            console.print(f"[bold red]✗ Session expired [{code}]: Refresh token is no longer valid.[/bold red]")
+            console.print(f"[dim]Cause: {exc}[/dim]")
+            console.print("[yellow]Fix: Run 'flair auth login --username <user>' to sign in again.[/yellow]")
+        return
+
+    console.print(f"[bold red]✗ Login failed [{code}]: {exc}[/bold red]")
+    console.print("[yellow]Fix: Check your username/email and password and try again.[/yellow]")
+
+
+def _format_session_identity(s: session_mod.Session) -> str:
+    principal = s.principal or s.wallet_address or "unknown"
+    if s.username:
+        email_part = f", {s.email}" if s.email else ""
+        return f"{s.username} ({principal}{email_part})"
+    return principal
+
+
+def _password_login(
+    username: Optional[str],
+    password: Optional[str],
+    password_stdin: bool,
+    force: bool,
+):
+    """Authenticate directly in the terminal via Local Credential (username/email + password)."""
+    if password is not None and password_stdin:
+        console.print("[bold red]✗ Error [CONFLICTING_PASSWORD_INPUT]: Cannot combine --password and --password-stdin.[/bold red]")
         raise typer.Exit(code=1)
 
-    if ssh:
+    if not force:
+        existing_session = session_mod.load_session(auto_renew=False)
+        if existing_session:
+            console.print("✓ [bold green]You are already logged in[/bold green]")
+            console.print(f"Identity: [bold]{_format_session_identity(existing_session)}[/bold]")
+            console.print(f"Auth method: [dim]{existing_session.auth_method}[/dim]")
+            console.print(f"Session expires at: {existing_session.expires_at}")
+            console.print("[dim]Use --force to re-authenticate[/dim]")
+            return
+
+    identifier = (username or "").strip()
+    if not identifier:
+        if password_stdin:
+            console.print("[bold red]✗ Error [USERNAME_REQUIRED]: --username (-u) is required when using --password-stdin.[/bold red]")
+            raise typer.Exit(code=1)
+        identifier = typer.prompt("Username or email").strip()
+        if not identifier:
+            console.print("[bold red]✗ Error [CREDENTIALS_REQUIRED]: Username or email cannot be empty.[/bold red]")
+            raise typer.Exit(code=1)
+
+    secret_password = password
+    if password_stdin:
+        secret_password = sys.stdin.read().rstrip("\r\n")
+        if not secret_password:
+            console.print("[bold red]✗ Error [CREDENTIALS_REQUIRED]: No password received on stdin.[/bold red]")
+            raise typer.Exit(code=1)
+    elif secret_password is None:
+        secret_password = typer.prompt("Password", hide_input=True)
+        if not secret_password:
+            console.print("[bold red]✗ Error [CREDENTIALS_REQUIRED]: Password cannot be empty.[/bold red]")
+            raise typer.Exit(code=1)
+
+    try:
+        s = auth_providers_mod.authenticate_with_password(
+            identifier=identifier,
+            password=secret_password,
+            save=True,
+        )
+        console.print("✓ [bold green]Login successful (Local Credential auto-refresh enabled)[/bold green]")
+        if s.username:
+            email_suffix = f" ({s.email})" if s.email else ""
+            console.print(f"User: [bold]{s.username}[/bold]{email_suffix}")
+        console.print(f"Principal: [bold]{s.principal or s.wallet_address}[/bold]")
+        console.print(f"Auth method: [dim]password (auto-refresh)[/dim]")
+        console.print(f"Access token expires at: [dim]{s.expires_at} (auto-refreshes transparently)[/dim]")
+        if s.refresh_expires_at:
+            console.print(f"Refresh session expires at: [dim]{s.refresh_expires_at}[/dim]")
+        return
+    except auth_providers_mod.PasswordAuthError as exc:
+        _print_password_auth_error(exc)
+        raise typer.Exit(code=2)
+    except Exception as exc:
+        handle_cli_exception(exc, context="Local Credential login", endpoint="/auth/signin/password", default_exit_code=2)
+
+
+@app.command("login")
+def login(
+    auth_url: Optional[str] = typer.Option(None, "--auth-url", help="Shared authentication frontend URL (browser login)"),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Print the login URL instead of opening a browser"),
+    force: bool = typer.Option(False, "--force", help="Force re-authentication even if a valid session exists"),
+    ssh: bool = typer.Option(False, "--ssh", help="Authenticate via local Flair SSH Auth Key challenge-response"),
+    browser: bool = typer.Option(False, "--browser", help="Authenticate via FlairHub browser sign-in (OAuth, Wallet, or Local Credential)"),
+    key_path: Optional[str] = typer.Option(None, "--key-path", help="Explicit SSH private key path (implies --ssh)"),
+    local: bool = typer.Option(False, "--local", help="Authenticate in the terminal with Local Credential (prompts for username/email and password)"),
+    username: Optional[str] = typer.Option(None, "--username", "-u", help="Username or email for Local Credential login (prompts securely if --password is omitted)"),
+    password: Optional[str] = typer.Option(None, "--password", "-p", help="Password for Local Credential login (prefer omitting to prompt securely or use --password-stdin)"),
+    password_stdin: bool = typer.Option(False, "--password-stdin", help="Read Local Credential password from stdin (safe for scripts/CI)"),
+):
+    """Authenticate with FlairHub via Browser, SSH Key, or Local Credential.
+
+    Pathways:
+      - flair auth login                              Open FlairHub browser sign-in (OAuth, Wallet, or Local)
+      - flair auth login --ssh [--key-path <path>]    Authenticate via registered SSH Auth Key
+      - flair auth login --username <user>            Authenticate via Local Credential (masked password prompt)
+      - flair auth login -u <user> -p <password>      Direct Local Credential login (or use --password-stdin)
+      - flair auth login --local                      Interactive Local Credential login (prompts for both)
+    """
+    wants_ssh = ssh or bool(key_path)
+    wants_local = local or (username is not None) or (password is not None) or password_stdin
+    wants_browser = browser or no_browser or bool(auth_url)
+
+    selected_count = sum([wants_ssh, wants_local, wants_browser])
+    if selected_count > 1:
+        console.print(
+            "[bold red]✗ Error [CONFLICTING_AUTH_OPTIONS]: Choose only one authentication pathway "
+            "(--browser, --ssh, or --username/--password/--local).[/bold red]"
+        )
+        raise typer.Exit(code=1)
+
+    if wants_ssh:
         return _ssh_login(key_path=key_path, force=force, fallback_to_browser=False)
 
-    explicit_browser = browser or no_browser or bool(auth_url)
-    if not explicit_browser:
-        detected_key = ssh_mod.find_local_flair_ssh_key(key_path_override=key_path)
-        if detected_key is not None:
-            return _ssh_login(
-                key_path=str(detected_key),
-                force=force,
-                fallback_to_browser=True,
-                auth_url=auth_url,
-                open_browser=not no_browser,
-            )
+    if wants_local:
+        return _password_login(
+            username=username,
+            password=password,
+            password_stdin=password_stdin,
+            force=force,
+        )
 
     return _browser_login(auth_url=auth_url, open_browser=not no_browser, force=force)
 
@@ -737,17 +905,37 @@ def status(
         raise typer.Exit(code=0)
 
     is_ssh = raw_session.auth_method == "ssh"
-    method_label = "ssh (auto-renew)" if is_ssh else raw_session.auth_method
+    is_password = raw_session.auth_method == "password"
+    if is_ssh:
+        method_label = "ssh (auto-renew)"
+    elif is_password:
+        method_label = "password (auto-refresh)"
+    else:
+        method_label = raw_session.auth_method
 
     if offline:
         s = session_mod.load_session(auto_renew=False)
         if not s:
             if is_ssh:
-                principal = raw_session.principal or raw_session.wallet_address
+                identity_label = _format_session_identity(raw_session)
                 fp_note = f", key: {raw_session.ssh_fingerprint}" if raw_session.ssh_fingerprint else ""
                 console.print(
-                    f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} "
+                    f"Logged in as [bold]{identity_label}[/bold] via {method_label}{fp_note} "
                     f"(cached token expired: {raw_session.expires_at}; will auto-renew online) "
+                    "[yellow](offline check only)[/yellow]",
+                    style="green",
+                )
+                return
+            if is_password and session_mod.is_refresh_token_valid(raw_session):
+                identity_label = _format_session_identity(raw_session)
+                refresh_note = (
+                    f"; refresh valid until: {raw_session.refresh_expires_at}"
+                    if raw_session.refresh_expires_at
+                    else ""
+                )
+                console.print(
+                    f"Logged in as [bold]{identity_label}[/bold] via {method_label} "
+                    f"(cached access token expired: {raw_session.expires_at}{refresh_note}; will auto-refresh online) "
                     "[yellow](offline check only)[/yellow]",
                     style="green",
                 )
@@ -758,22 +946,63 @@ def status(
             )
             raise typer.Exit(code=2)
 
-        principal = s.principal or s.wallet_address
+        identity_label = _format_session_identity(s)
         fp_note = f", key: {s.ssh_fingerprint}" if s.ssh_fingerprint else ""
+        refresh_note = (
+            f", refresh expires: {s.refresh_expires_at}"
+            if is_password and s.refresh_expires_at
+            else ""
+        )
         console.print(
-            f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} "
-            f"(expires: {s.expires_at}) [yellow](offline check only)[/yellow]",
+            f"Logged in as [bold]{identity_label}[/bold] via {method_label}{fp_note} "
+            f"(expires: {s.expires_at}{refresh_note}) [yellow](offline check only)[/yellow]",
             style="green",
         )
         return
 
-    s = session_mod.load_session(auto_renew=True)
+    # Online check: handle password refresh errors explicitly so REFRESH_TOKEN_REUSED is surfaced clearly
+    s = session_mod.load_session(auto_renew=False)
+    if s is None and is_password:
+        if not session_mod.is_refresh_token_valid(raw_session):
+            session_mod.clear_session()
+            console.print(
+                "Not logged in (refresh session expired — run 'flair auth login --username <user>')",
+                style="red",
+            )
+            raise typer.Exit(code=2)
+        try:
+            s = auth_providers_mod.refresh_password_session(raw_session, save=True)
+        except auth_providers_mod.RefreshTokenRevokedError as exc:
+            session_mod.clear_session()
+            _print_password_auth_error(exc)
+            raise typer.Exit(code=2)
+        except (httpx.RequestError, httpx.TimeoutException):
+            identity_label = _format_session_identity(raw_session)
+            console.print(
+                f"Logged in as [bold]{identity_label}[/bold] via {method_label} "
+                f"(cached access token expired: {raw_session.expires_at}) "
+                "[yellow](offline — could not auto-refresh with backend)[/yellow]",
+                style="green",
+            )
+            return
+        except Exception:
+            identity_label = _format_session_identity(raw_session)
+            console.print(
+                f"Logged in as [bold]{identity_label}[/bold] via {method_label} "
+                f"(cached access token expired: {raw_session.expires_at}) "
+                "[yellow](offline — could not auto-refresh with backend)[/yellow]",
+                style="green",
+            )
+            return
+    elif s is None:
+        s = session_mod.load_session(auto_renew=True)
+
     if not s:
         if is_ssh and session_mod.has_stored_session_file():
             # SSH binding preserved (e.g. offline/network or passphrase unavailable during renewal)
-            principal = raw_session.principal or raw_session.wallet_address
+            identity_label = _format_session_identity(raw_session)
             console.print(
-                f"Logged in as [bold]{principal}[/bold] via {method_label} "
+                f"Logged in as [bold]{identity_label}[/bold] via {method_label} "
                 f"(cached token expired: {raw_session.expires_at}) "
                 "[yellow](offline — could not auto-renew with backend)[/yellow]",
                 style="green",
@@ -785,8 +1014,13 @@ def status(
         )
         raise typer.Exit(code=2)
 
-    principal = s.principal or s.wallet_address
+    identity_label = _format_session_identity(s)
     fp_note = f", key: {s.ssh_fingerprint}" if s.ssh_fingerprint else ""
+    refresh_note = (
+        f", refresh expires: {s.refresh_expires_at}"
+        if is_password and s.refresh_expires_at
+        else ""
+    )
 
     try:
         with _client_with_auth() as client:
@@ -801,15 +1035,22 @@ def status(
         if 200 <= resp.status_code < 300:
             # Reload in case FlairAutoRenewAuth silently renewed during the request
             refreshed = session_mod.load_session(auto_renew=False) or s
+            refreshed_identity = _format_session_identity(refreshed)
+            refreshed_note = (
+                f", refresh expires: {refreshed.refresh_expires_at}"
+                if is_password and refreshed.refresh_expires_at
+                else ""
+            )
             console.print(
-                f"Logged in as [bold]{refreshed.principal or refreshed.wallet_address}[/bold] "
-                f"via {method_label}{fp_note} (expires: {refreshed.expires_at}, verified with backend)",
+                f"Logged in as [bold]{refreshed_identity}[/bold] "
+                f"via {method_label}{fp_note} (expires: {refreshed.expires_at}{refreshed_note}, verified with backend)",
                 style="green",
             )
             return
         # Non-401 server errors (e.g. 5xx wake-up/outage): keep valid local session and warn
         console.print(
-            f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} (expires: {s.expires_at}) "
+            f"Logged in as [bold]{identity_label}[/bold] via {method_label}{fp_note} "
+            f"(expires: {s.expires_at}{refresh_note}) "
             f"[yellow](offline — backend returned HTTP {resp.status_code})[/yellow]",
             style="green",
         )
@@ -817,7 +1058,8 @@ def status(
         raise
     except (httpx.RequestError, httpx.TimeoutException):
         console.print(
-            f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} (expires: {s.expires_at}) "
+            f"Logged in as [bold]{identity_label}[/bold] via {method_label}{fp_note} "
+            f"(expires: {s.expires_at}{refresh_note}) "
             "[yellow](offline — could not verify with backend)[/yellow]",
             style="green",
         )
@@ -825,6 +1067,27 @@ def status(
 
 @app.command("logout")
 def logout():
-    """Logout and clear local session token (disables SSH auto-renewal until next login)."""
+    """Logout this device and clear local session (revokes only this machine's Refresh Token family)."""
+    raw_session = session_mod.load_session_raw()
+    revoked_server = True
+    had_password_refresh = bool(
+        raw_session and raw_session.auth_method == "password" and raw_session.refresh_token
+    )
+    if had_password_refresh and raw_session and raw_session.refresh_token:
+        revoked_server = auth_providers_mod.revoke_password_session(
+            raw_session.refresh_token,
+            timeout=5.0,
+        )
+
     session_mod.clear_session()
+
+    if had_password_refresh and not revoked_server:
+        console.print(
+            "Local session cleared [yellow](warning: could not reach FlairHub to revoke this device's refresh token)[/yellow]",
+            style="green",
+        )
+        return
+    if had_password_refresh:
+        console.print("Logged out, device refresh session revoked, and local session cleared", style="green")
+        return
     console.print("Logged out and session cleared", style="green")

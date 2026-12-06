@@ -37,6 +37,10 @@ DEFAULT_SESSION_TIMEOUT_MINUTES = 30
 # Session Tokens when no embedded JWT `exp` claim is present.
 DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES = 15
 
+# Canonical default Local Credential access Session Token lifetime in minutes (15 min = 900s),
+# aligned with flairhub-backend LOCAL_ACCESS_JWT_EXPIRES_IN_SECONDS=900.
+DEFAULT_CLI_PASSWORD_SESSION_TIMEOUT_MINUTES = 15
+
 
 class FlairConfig(BaseModel):
     api_base_url: Optional[str] = "https://flair-test-backend.onrender.com/"
@@ -45,6 +49,8 @@ class FlairConfig(BaseModel):
     session_timeout_minutes: Optional[int] = DEFAULT_SESSION_TIMEOUT_MINUTES
     # Fallback session timeout in minutes for CLI SSH-minted tokens (default 15 min = 900s)
     cli_ssh_session_timeout_minutes: Optional[int] = DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
+    # Fallback session timeout in minutes for Local Credential access tokens (default 15 min = 900s)
+    cli_password_session_timeout_minutes: Optional[int] = DEFAULT_CLI_PASSWORD_SESSION_TIMEOUT_MINUTES
     # Legacy fallback in hours retained for backwards compatibility with older config.yaml files
     session_timeout_hours: Optional[float] = None
     # Optional explicit path to the Flair SSH Auth Key (defaults to ~/.ssh/id_ed25519_flair)
@@ -77,6 +83,25 @@ def get_fallback_cli_ssh_session_timeout_minutes(cfg: Optional[FlairConfig] = No
     ):
         return int(active_cfg.cli_ssh_session_timeout_minutes)
     return DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
+
+
+def get_fallback_cli_password_session_timeout_minutes(cfg: Optional[FlairConfig] = None) -> int:
+    """Resolve positive Local Credential access Session Token TTL fallback in minutes (default 15 min / 900s)."""
+    env_seconds = os.environ.get("LOCAL_ACCESS_JWT_EXPIRES_IN_SECONDS")
+    if env_seconds:
+        try:
+            parsed = float(env_seconds)
+            if parsed > 0:
+                return max(1, int(round(parsed / 60)))
+        except ValueError:
+            pass
+    active_cfg = cfg if cfg is not None else load_config()
+    if (
+        active_cfg.cli_password_session_timeout_minutes is not None
+        and active_cfg.cli_password_session_timeout_minutes > 0
+    ):
+        return int(active_cfg.cli_password_session_timeout_minutes)
+    return DEFAULT_CLI_PASSWORD_SESSION_TIMEOUT_MINUTES
 
 
 def resolve_ssh_key_path(

@@ -39,7 +39,7 @@ Following [ADR 0005](./0005-authoritative-session-expiry-and-status-verification
    - Silent auto-renewal on local expiry or HTTP `401` runs **strictly** when `session.json` is present and bound with `auth_method == "ssh"`.
    - Running `flair auth logout` deletes `session.json`, leaving the CLI genuinely logged out; expired non-SSH sessions or logged-out states MUST NOT silently auto-authenticate via SSH on subsequent commands.
    - If the backend rejects an SSH challenge or verification with `401` (e.g., the key was revoked), the CLI clears `session.json` and stops retrying.
-   - `flair auth login` checks for a configured local Flair SSH key and authenticates directly via SSH without opening a browser (unless `--browser` is passed, or no local key exists).
+   - `flair auth login` checks for a configured local Flair SSH key and authenticates directly via SSH without opening a browser (unless `--browser` is passed, or no local key exists). _(Superseded by [ADR 0008](./0008-local-credential-cli-auth-and-login-refactor.md): plain `flair auth login` now always opens browser sign-in, and SSH login is invoked explicitly via `flair auth login --ssh`.)_
 
 6. **Canonical Principal & Common Auth Compatibility**:
    - `POST /auth/ssh/verify` returns canonical `principal` plus linked `walletAddress` (if any) so `session.json` works uniformly across Google-only, Wallet-only, and multi-identity accounts.

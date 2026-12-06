@@ -318,6 +318,46 @@ _OPENAPI_ERROR_MAP: dict[str, dict[int, tuple[str, str]]] = {
             "Backend packaging error. Please try again later."
         ),
     },
+    "auth_signin_password": {
+        400: (
+            "Invalid or incomplete Local Credential sign-in request.",
+            "Provide both username/email (--username) and password (--password or interactive prompt)."
+        ),
+        401: (
+            "Invalid username/email or password (INVALID_CREDENTIALS).",
+            "Verify your credentials or reset your password on FlairHub."
+        ),
+        403: (
+            "Email address not verified (EMAIL_NOT_VERIFIED).",
+            "Verify your email address via the link sent by FlairHub before signing in."
+        ),
+        423: (
+            "Account temporarily locked due to repeated failed sign-in attempts (ACCOUNT_LOCKED).",
+            "Wait for the lockout period to expire or reset your password on FlairHub."
+        ),
+        429: (
+            "Too many sign-in attempts (RATE_LIMITED).",
+            "Wait a minute before retrying."
+        ),
+        500: (
+            "FlairHub encountered a server error while authenticating your Local Credential.",
+            "Please wait a moment and try again."
+        ),
+    },
+    "auth_refresh": {
+        401: (
+            "Refresh session expired, revoked, or flagged for token reuse.",
+            "Run 'flair auth login --username <user>' to establish a fresh session."
+        ),
+        429: (
+            "Too many token refresh requests (RATE_LIMITED).",
+            "Wait a moment before retrying."
+        ),
+        500: (
+            "FlairHub encountered a server error while refreshing your session.",
+            "Please try again shortly."
+        ),
+    },
     "user_keys": {
         400: (
             "Invalid SSH public key format (must be OpenSSH format, e.g. ssh-ed25519).",
@@ -380,6 +420,10 @@ def _match_endpoint_category(endpoint_or_url: str) -> str:
         return "commit_status_sync"
     if "/commit/hash/" in e and "/pull" in e:
         return "commit_pull"
+    if "/auth/signin/password" in e:
+        return "auth_signin_password"
+    if "/auth/refresh" in e:
+        return "auth_refresh"
     if "/user/keys" in e:
         return "user_keys"
     if "/repo/hash/" in e:
@@ -402,19 +446,24 @@ def format_api_error(
     category = _match_endpoint_category(endpoint_or_url)
     mapping = _OPENAPI_ERROR_MAP.get(category, {}).get(status_code)
 
-    # Extract any server-provided error detail
+    # Extract any server-provided error code & detail
+    server_code = None
     server_detail = None
     if isinstance(response_data, dict):
-        server_detail = (
-            response_data.get("error", {}).get("message")
-            if isinstance(response_data.get("error"), dict)
-            else response_data.get("error")
-        ) or response_data.get("message") or response_data.get("detail")
+        err_field = response_data.get("error")
+        if isinstance(err_field, dict):
+            server_code = err_field.get("code") or response_data.get("code")
+            server_detail = err_field.get("message")
+        else:
+            server_code = response_data.get("code")
+            server_detail = err_field
+        server_detail = server_detail or response_data.get("message") or response_data.get("detail")
 
     if mapping:
         cause, fix = mapping
         if server_detail and str(server_detail).strip():
-            cause = f"{cause} (Backend: {server_detail})"
+            code_prefix = f"[{server_code}] " if server_code else ""
+            cause = f"{cause} (Backend: {code_prefix}{server_detail})"
     else:
         # Generic HTTP status code fallback based on HTTP/OpenAPI conventions
         if status_code == 400:
@@ -432,6 +481,12 @@ def format_api_error(
         elif status_code == 409:
             cause = "Conflict: Remote state has diverged or conflicting data exists."
             fix = "Synchronize local state with 'flair pull' before retrying."
+        elif status_code == 423:
+            cause = "Locked: The account or resource is temporarily locked."
+            fix = "Wait for the lockout period to finish or reset your password on FlairHub."
+        elif status_code == 429:
+            cause = "Too Many Requests: Rate limit exceeded."
+            fix = "Wait a moment before retrying."
         elif status_code >= 500:
             cause = f"Internal Server Error (HTTP {status_code}) occurred on the FlairHub backend."
             fix = "The remote server encountered an error. Please wait a moment and try again."
@@ -440,20 +495,22 @@ def format_api_error(
             fix = "Check server status and command syntax."
 
         if server_detail and str(server_detail).strip():
-            cause = f"{cause} (Backend: {server_detail})"
+            code_prefix = f"[{server_code}] " if server_code else ""
+            cause = f"{cause} (Backend: {code_prefix}{server_detail})"
 
     # Exit code determination:
-    # 2: Authentication / Authorization (401, 403)
+    # 2: Authentication / Authorization (401, 403, 423)
     # 3: Server / Network error (500-599)
-    # 1: Client / operational validation (400, 404, 409)
-    if status_code in (401, 403):
+    # 1: Client / operational validation (400, 404, 409, 429)
+    if status_code in (401, 403, 423):
         exit_code = 2
     elif status_code >= 500:
         exit_code = 3
     else:
         exit_code = 1
 
-    summary = f"Error communicating with server (HTTP {status_code})"
+    code_badge = f" [{server_code}]" if server_code else ""
+    summary = f"Error communicating with server (HTTP {status_code}{code_badge})"
     return summary, cause, fix, exit_code
 
 

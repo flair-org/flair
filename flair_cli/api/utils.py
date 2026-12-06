@@ -3,8 +3,10 @@ import httpx
 from ..core.config import load_config
 from ..core.session import clear_session, load_session, load_session_raw
 from ..core.auth_providers import (
+    RefreshTokenRevokedError,
     SshKeyRevokedError,
     get_auth_provider,
+    renew_session,
     renew_ssh_session,
     resolve_env_pat_token,
 )
@@ -29,14 +31,15 @@ def _get_timeout() -> float:
 
 
 class FlairAutoRenewAuth(httpx.Auth):
-    """Pluggable httpx.Auth handler supporting silent single-retry SSH session renewal
-    and reserved future HTTPS PAT (`FLAIR_TOKEN`) headers.
+    """Pluggable httpx.Auth handler supporting silent single-retry session renewal
+    for SSH (`auth_method == "ssh"`) and Local Credential (`auth_method == "password"`),
+    plus reserved future HTTPS PAT (`FLAIR_TOKEN`) headers.
 
     Strict invariants:
     - Never auto-authenticates when `session.json` is absent (e.g. after `flair auth logout`).
-    - Never auto-authenticates expired browser sessions via SSH.
-    - Retries a mid-flight HTTP 401 at most once, and only when `auth_method == "ssh"`.
-    - If renewal itself fails with 401 (revoked key), clears `session.json` and stops retrying.
+    - Never auto-authenticates expired browser sessions via SSH or password.
+    - Retries a mid-flight HTTP 401 at most once, and only when the bound provider supports auto-renewal.
+    - If renewal fails with revocation/reuse (401), clears stored session and stops retrying.
     """
 
     def auth_flow(self, request: httpx.Request):
@@ -56,8 +59,11 @@ class FlairAutoRenewAuth(httpx.Auth):
             raw_session = load_session_raw()
             if raw_session and get_auth_provider(raw_session.auth_method).can_auto_renew(raw_session):
                 try:
-                    renewed = renew_ssh_session(raw_session)
-                except SshKeyRevokedError:
+                    if raw_session.auth_method == "ssh":
+                        renewed = renew_ssh_session(raw_session)
+                    else:
+                        renewed = renew_session(raw_session)
+                except (SshKeyRevokedError, RefreshTokenRevokedError):
                     clear_session()
                     return
                 except Exception:

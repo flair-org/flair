@@ -1,6 +1,8 @@
 """
-Session management: stores session token and principal metadata in ~/.flair/session.json.
-NOTE: We never store private keys.
+Session management: stores session tokens and principal metadata via a pluggable
+SessionStore seam (defaulting to ~/.flair/session.json with 0o600 permissions and
+atomic replacement).
+NOTE: We never store private keys or raw user passwords.
 
 Embedded token expiration (JWT `exp` claim or `universal` wallet `Expiration Time`) is
 the single source of truth for Auth Session validity. Local `expires_at` is derived from
@@ -11,16 +13,23 @@ Debashish Buragohain
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import json
 import math
 import os
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional, Protocol
 
 from pydantic import BaseModel
 
-from .config import DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES, DEFAULT_SESSION_TIMEOUT_MINUTES
+from .config import (
+    DEFAULT_CLI_PASSWORD_SESSION_TIMEOUT_MINUTES,
+    DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES,
+    DEFAULT_SESSION_TIMEOUT_MINUTES,
+)
 
 # Match flair_frontend's 10-second clock-skew buffer so near-expired tokens
 # fail fast locally instead of producing mid-flight 401 errors.
@@ -30,6 +39,7 @@ _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _B58_MAP = {ch: idx for idx, ch in enumerate(_B58_ALPHABET)}
 _MAX_EPOCH_SECONDS = 32503680000  # 3000-01-01T00:00:00Z sanity ceiling
 _MAX_DECODE_TOKEN_LEN = 16384
+_STALE_REFRESH_LOCK_SECONDS = 30.0
 
 
 def get_session_path() -> Path:
@@ -50,10 +60,131 @@ class Session(BaseModel):
     # Canonical identity is always `principal`; both are checked uniformly.
     wallet_address: Optional[str] = None
     expires_at: Optional[str] = None  # ISO 8601 UTC datetime string
-    # Pluggable auth method seam: "browser" | "ssh" | "pat" (extensible)
+    # Pluggable auth method seam: "browser" | "ssh" | "password" | "pat"
     auth_method: str = "browser"
     ssh_fingerprint: Optional[str] = None
     key_path: Optional[str] = None
+    # Local Credential (auth_method == "password") rotating Refresh Token metadata
+    refresh_token: Optional[str] = None
+    refresh_expires_at: Optional[str] = None  # ISO 8601 UTC datetime string
+    username: Optional[str] = None
+    email: Optional[str] = None
+
+
+class SessionStore(Protocol):
+    """Pluggable credential storage seam (FileSessionStore default; future OS keyring)."""
+
+    def exists(self) -> bool: ...
+
+    def load_raw(self) -> Optional[Session]: ...
+
+    def save(self, session: Session) -> None: ...
+
+    def clear(self) -> None: ...
+
+
+class FileSessionStore:
+    """Default file-backed SessionStore writing atomically with 0o600 permissions."""
+
+    def exists(self) -> bool:
+        return get_session_path().exists()
+
+    def load_raw(self) -> Optional[Session]:
+        session_path = get_session_path()
+        if not session_path.exists():
+            return None
+        try:
+            data = json.loads(session_path.read_text(encoding="utf-8"))
+            return Session(**data)
+        except Exception:
+            return None
+
+    def save(self, session: Session) -> None:
+        session_path = get_session_path()
+        session_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = session.model_dump_json()
+        tmp_path = session_path.parent / f".{session_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, session_path)
+            try:
+                os.chmod(session_path, 0o600)
+            except OSError:
+                pass
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def clear(self) -> None:
+        session_path = get_session_path()
+        if session_path.exists():
+            session_path.unlink()
+
+
+_ACTIVE_SESSION_STORE: SessionStore = FileSessionStore()
+
+
+def get_session_store() -> SessionStore:
+    """Return the active SessionStore implementation."""
+    return _ACTIVE_SESSION_STORE
+
+
+def set_session_store(store: SessionStore) -> None:
+    """Replace the active SessionStore implementation (e.g. OS keyring or test double)."""
+    global _ACTIVE_SESSION_STORE
+    _ACTIVE_SESSION_STORE = store
+
+
+@contextmanager
+def session_refresh_lock(timeout_seconds: float = 10.0) -> Iterator[None]:
+    """Cross-platform inter-process lock around single-use Refresh Token rotation.
+
+    Prevents concurrent CLI invocations from submitting the same single-use Refresh Token
+    simultaneously and triggering backend REFRESH_TOKEN_REUSED family revocation.
+    """
+    session_path = get_session_path()
+    session_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = session_path.parent / ".session.refresh.lock"
+
+    deadline = time.monotonic() + max(0.1, timeout_seconds)
+    lock_fd: Optional[int] = None
+
+    while True:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(lock_fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(lock_fd)
+            lock_fd = None
+            break
+        except FileExistsError:
+            # Evict abandoned lockfiles left behind by hard-killed processes
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                if age > _STALE_REFRESH_LOCK_SECONDS:
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                pass
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for Flair session refresh lock.")
+            time.sleep(0.025)
+
+    try:
+        yield
+    finally:
+        try:
+            if lock_path.exists():
+                lock_path.unlink()
+        except OSError:
+            pass
 
 
 def format_utc_iso(dt: datetime) -> str:
@@ -178,30 +309,35 @@ def resolve_session_expiry(
     embedded = extract_token_expiry(token)
     if embedded is not None:
         return embedded, True
-    default_minutes = (
-        DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
-        if auth_method == "ssh"
-        else DEFAULT_SESSION_TIMEOUT_MINUTES
-    )
+    if auth_method == "ssh":
+        default_minutes = DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
+    elif auth_method == "password":
+        default_minutes = DEFAULT_CLI_PASSWORD_SESSION_TIMEOUT_MINUTES
+    else:
+        default_minutes = DEFAULT_SESSION_TIMEOUT_MINUTES
     safe_minutes = fallback_minutes if (fallback_minutes and fallback_minutes > 0) else default_minutes
     return datetime.now(timezone.utc) + timedelta(minutes=safe_minutes), False
 
 
+def is_refresh_token_valid(session: Optional[Session]) -> bool:
+    """Return True if `session` holds a non-expired Refresh Token."""
+    if not session or not session.refresh_token:
+        return False
+    if session.refresh_expires_at:
+        expires_dt = _parse_iso_utc(session.refresh_expires_at)
+        if expires_dt is None or is_expiry_passed(expires_dt):
+            return False
+    return True
+
+
 def has_stored_session_file() -> bool:
-    """Return True if a session.json file currently exists on disk."""
-    return get_session_path().exists()
+    """Return True if a stored session currently exists in the active SessionStore."""
+    return get_session_store().exists()
 
 
 def load_session_raw() -> Optional[Session]:
-    """Read session.json from disk without validating expiry or mutating/clearing the file."""
-    session_path = get_session_path()
-    if not session_path.exists():
-        return None
-    try:
-        data = json.loads(session_path.read_text(encoding="utf-8"))
-        return Session(**data)
-    except Exception:
-        return None
+    """Read session from store without validating expiry or mutating/clearing it."""
+    return get_session_store().load_raw()
 
 
 def _is_session_token_expired(session: Session) -> tuple[bool, Optional[str]]:
@@ -220,17 +356,23 @@ def _is_session_token_expired(session: Session) -> tuple[bool, Optional[str]]:
 
 
 def load_session(auto_renew: bool = True) -> Optional[Session]:
-    """Load active session from disk.
+    """Load active session from store.
 
     Strict invariants:
-    - If `session.json` does not exist (e.g., after `flair auth logout`), NEVER auto-authenticate.
+    - If no session exists (e.g., after `flair auth logout`), NEVER auto-authenticate.
     - If `auth_method == "browser"` (or legacy session without `auth_method`) and expired,
-      auto-clear `session.json` and return `None` (NEVER fall back to SSH auto-auth).
+      auto-clear stored session and return `None` (NEVER fall back to SSH/password auto-auth).
     - If `auth_method == "ssh"` and expired:
       - When `auto_renew=True`, silently renew via SSH challenge-response and save the fresh JWT.
-        If the key was revoked on the backend (`401`), clear `session.json` and return `None`.
-        On offline/network or passphrase errors, preserve `session.json` binding and return `None`.
+        If the key was revoked on the backend (`401`), clear stored session and return `None`.
+        On offline/network or passphrase errors, preserve SSH binding and return `None`.
       - When `auto_renew=False`, return `None` without deleting the SSH binding.
+    - If `auth_method == "password"` and expired:
+      - If no valid Refresh Token remains, clear stored session and return `None`.
+      - When `auto_renew=True`, silently rotate via `POST /auth/refresh` under the refresh lock.
+        If rejected/reused (`401`), clear stored session and return `None`.
+        On offline/network errors, preserve the Refresh Token binding and return `None`.
+      - When `auto_renew=False`, return `None` without deleting the valid Refresh Token binding.
     - If `auth_method == "pat"` (future HTTPS PAT seam), return active token unless expired.
     """
     session = load_session_raw()
@@ -256,20 +398,30 @@ def load_session(auto_renew: bool = True) -> Optional[Session]:
         except Exception:
             return None
 
+    if session.auth_method == "password":
+        if not is_refresh_token_valid(session):
+            clear_session()
+            return None
+        if not auto_renew:
+            return None
+        from .auth_providers import RefreshTokenRevokedError, refresh_password_session
+
+        try:
+            return refresh_password_session(session)
+        except RefreshTokenRevokedError:
+            clear_session()
+            return None
+        except Exception:
+            return None
+
     # Browser / non-renewable session: purge stale file and return None
     clear_session()
     return None
 
 
 def save_session(session: Session):
-    """Save session to disk with restrictive permissions where supported."""
-    session_path = get_session_path()
-    session_path.parent.mkdir(parents=True, exist_ok=True)
-    session_path.write_text(session.model_dump_json(), encoding="utf-8")
-    try:
-        os.chmod(session_path, 0o600)
-    except OSError:
-        pass
+    """Save session via the active SessionStore."""
+    get_session_store().save(session)
 
 
 def is_session_valid() -> bool:
@@ -285,7 +437,5 @@ def get_valid_token() -> Optional[str]:
 
 
 def clear_session():
-    """Delete session file."""
-    session_path = get_session_path()
-    if session_path.exists():
-        session_path.unlink()
+    """Clear active session via the active SessionStore."""
+    get_session_store().clear()

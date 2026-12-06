@@ -228,6 +228,37 @@ def _compute_param_hash(file_path: Path) -> str:
     return sha256.hexdigest()
 
 
+def _resolve_optional_ssh_identity(client_factory=_client_with_auth):
+    """Best-effort resolution of a locally available SSH signing key matching a registered key.
+
+    Per ADR 0009:
+    - Returns the matching `SSHAgentIdentity` when available so commits get Ed25519 signing.
+    - Returns `None` when no registered/local SSH key is configured so commits proceed with
+      session-authenticated attestation (`SESSION`).
+    - Propagates HTTP 401/403 authentication errors so invalid sessions fail fast.
+    """
+    with client_factory() as client:
+        response = client.get(f"{_base_url()}/api/user/keys")
+        response.raise_for_status()
+        registered_keys = response.json().get("data", [])
+
+    registered_fingerprints = {
+        key.get("fingerprint") for key in registered_keys if isinstance(key, dict) and key.get("fingerprint")
+    }
+    if not registered_fingerprints:
+        return None
+
+    agent_identities = load_ssh_agent_identities()
+    if not agent_identities:
+        return None
+
+    for fingerprint in registered_fingerprints:
+        identity = find_agent_identity_by_fingerprint(fingerprint, agent_identities)
+        if identity:
+            return identity
+    return None
+
+
 @app.command()
 def push(
     branch_name: str = typer.Argument(None, help="Branch name to push to"),
@@ -325,28 +356,13 @@ def push(
                     console.print(f"[red]✗ Commit {idx}: {denial_reason}[/red]")
                     raise typer.Exit(code=2)
 
-        # Load SSH identity for commit envelope signing
-        with _client_with_auth() as client:
-            response = client.get(f"{_base_url()}/api/user/keys")
-            response.raise_for_status()
-            registered_keys = response.json().get("data", [])
-
-        registered_fingerprints = {
-            key.get("fingerprint") for key in registered_keys if isinstance(key, dict) and key.get("fingerprint")
-        }
-        agent_identities = load_ssh_agent_identities()
-        if not agent_identities:
-            console.print("[red]No SSH keys are loaded in ssh-agent. Load key with ssh-add.[/red]")
-            raise typer.Exit(code=1)
-
-        ssh_identity = None
-        for fingerprint in registered_fingerprints:
-            ssh_identity = find_agent_identity_by_fingerprint(fingerprint, agent_identities)
-            if ssh_identity:
-                break
+        # Resolve optional SSH identity for Ed25519 commit signing (ADR 0009):
+        # sign when available, or fall back cleanly to session-authenticated attestation.
+        ssh_identity = _resolve_optional_ssh_identity(_client_with_auth)
         if not ssh_identity:
-            console.print("[red]No ssh-agent key matches a registered Flair SSH public key.[/red]")
-            raise typer.Exit(code=1)
+            console.print(
+                "[dim]No registered local SSH signing key found; pushing with session-authenticated commit attestation.[/dim]"
+            )
 
         # -------------------------------------------------------------
         # Phase 1: Push Manifest Handshake Negotiation
@@ -715,11 +731,6 @@ def push(
                 merged_parent_hashes=canonical_merged_parents,
             )
 
-            commit_signature = sign_canonical_payload(canonical_payload, ssh_identity)
-            if not commit_signature:
-                console.print(f"[red]✗ Failed to sign commit envelope for {local_id[:16]}[/red]")
-                raise typer.Exit(code=1)
-
             envelope = {
                 "localCommitHash": local_id,
                 "sessionId": receipts["sessionId"],
@@ -732,10 +743,15 @@ def push(
                 "architecture": framework,
                 "metrics": commit_metrics,
                 "commitType": commit_type,
-                "commitSignature": commit_signature,
-                "sshKeyFingerprint": ssh_identity.fingerprint.replace("ssh:", "").strip(),
                 "previousCommitHash": resolved_parent_hash,
             }
+            if ssh_identity is not None:
+                commit_signature = sign_canonical_payload(canonical_payload, ssh_identity)
+                if not commit_signature:
+                    console.print(f"[red]✗ Failed to sign commit envelope for {local_id[:16]}[/red]")
+                    raise typer.Exit(code=1)
+                envelope["commitSignature"] = commit_signature
+                envelope["sshKeyFingerprint"] = ssh_identity.fingerprint.replace("ssh:", "").strip()
             if canonical_merged_parents:
                 envelope["parentCommitHashes"] = canonical_merged_parents
 
@@ -940,27 +956,11 @@ def seqpush(
             raise typer.Exit(code=2)
 
         wallet_address = user_principal
-        with _c_auth() as client:
-            response = client.get(f"{_base_url()}/api/user/keys")
-            response.raise_for_status()
-            registered_keys = response.json().get("data", [])
-
-        registered_fingerprints = {
-            key.get("fingerprint") for key in registered_keys if isinstance(key, dict) and key.get("fingerprint")
-        }
-        agent_identities = load_ssh_agent_identities()
-        if not agent_identities:
-            console.print("[red]No SSH keys are loaded in ssh-agent. Load key with ssh-add.[/red]")
-            raise typer.Exit(code=1)
-
-        ssh_identity = None
-        for fingerprint in registered_fingerprints:
-            ssh_identity = find_agent_identity_by_fingerprint(fingerprint, agent_identities)
-            if ssh_identity:
-                break
+        ssh_identity = _resolve_optional_ssh_identity(_c_auth)
         if not ssh_identity:
-            console.print("[red]No ssh-agent key matches a registered Flair SSH public key.[/red]")
-            raise typer.Exit(code=1)
+            console.print(
+                "[dim]No registered local SSH signing key found; pushing with session-authenticated commit attestation.[/dim]"
+            )
 
         parent_commit_hash = remote_head_hash if remote_head_hash else "_GENESIS_COMMIT_"
         framework = repo_config.get("metadata", {}).get("framework") or repo_config.get("framework", "unknown")
@@ -1085,7 +1085,6 @@ def seqpush(
                 metrics=commit_metrics,
                 merged_parent_hashes=canonical_merged_parents,
             )
-            commit_signature = sign_canonical_payload(canonical_payload, ssh_identity)
             finalize_payload = {
                 "sessionId": session_id,
                 "initiateToken": initiate_token,
@@ -1096,10 +1095,15 @@ def seqpush(
                 "paramHash": param_hash,
                 "architecture": framework,
                 "metrics": commit_metrics,
-                "commitSignature": commit_signature,
-                "sshKeyFingerprint": ssh_identity.fingerprint.replace("ssh:", "").strip(),
                 "commitType": commit_type,
             }
+            if ssh_identity is not None:
+                commit_signature = sign_canonical_payload(canonical_payload, ssh_identity)
+                if not commit_signature:
+                    console.print(f"[red]✗ Commit {idx}: Failed to sign commit payload[/red]")
+                    raise typer.Exit(code=1)
+                finalize_payload["commitSignature"] = commit_signature
+                finalize_payload["sshKeyFingerprint"] = ssh_identity.fingerprint.replace("ssh:", "").strip()
             if canonical_merged_parents:
                 finalize_payload["mergedParentHashes"] = canonical_merged_parents
 

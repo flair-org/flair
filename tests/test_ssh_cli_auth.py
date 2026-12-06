@@ -339,7 +339,9 @@ def test_midflight_401_triggers_single_ssh_renewal_retry(tmp_path, monkeypatch):
     assert seen_auth_headers == [f"Bearer {old_jwt}", f"Bearer {new_jwt}"]
 
 
-def test_flair_auth_login_auto_detects_local_ssh_key(tmp_path, monkeypatch):
+def test_flair_auth_login_defaults_to_browser_and_explicit_ssh_uses_ssh_key(tmp_path, monkeypatch):
+    """Per ADR 0008, plain `flair auth login` always opens browser sign-in even if a local
+    SSH key exists; SSH login is selected explicitly via `flair auth login --ssh`."""
     _setup_isolated_env(tmp_path, monkeypatch)
     key_path = tmp_path / "id_ed25519_flair"
     meta = ssh_mod.generate_ssh_keypair(key_path, passphrase=None)
@@ -357,12 +359,16 @@ def test_flair_auth_login_auto_detects_local_ssh_key(tmp_path, monkeypatch):
     with patch.object(ap, "authenticate_with_ssh_key", return_value=ssh_session) as mock_ssh_auth, patch(
         "flair_cli.cli.auth._browser_login"
     ) as mock_browser:
-        res = runner.invoke(app, ["auth", "login"])
+        default_res = runner.invoke(app, ["auth", "login"])
+        assert default_res.exit_code == 0
+        assert mock_browser.call_count == 1
+        assert mock_ssh_auth.call_count == 0
 
-    assert res.exit_code == 0
-    assert "SSH auto-renew enabled" in res.stdout
-    assert mock_ssh_auth.call_count == 1
-    assert mock_browser.call_count == 0
+        ssh_res = runner.invoke(app, ["auth", "login", "--ssh"])
+        assert ssh_res.exit_code == 0
+        assert "SSH auto-renew enabled" in ssh_res.stdout
+        assert mock_ssh_auth.call_count == 1
+        assert mock_browser.call_count == 1
 
 
 def test_encrypted_key_in_noninteractive_shell_fails_fast(tmp_path):

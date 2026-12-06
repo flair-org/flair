@@ -52,6 +52,10 @@ _Avoid_: Merge parents, merged commits, parent hashes
 A succinct cryptographic proof generated via EZKL demonstrating verifiable execution of model inference or metric computation without exposing private evaluation datasets.
 _Avoid_: ZKML proof, audit proof, validity token
 
+**Commit Attestation**:
+The provenance proof recorded for a pushed commit — either cryptographic Ed25519 signing via a registered **SSH Auth Key** (`SSH`) or bearer-authenticated session proof (`SESSION`) — distinct from ZKML proof verification (`Commit.verified`).
+_Avoid_: Commit verification, commit auth, signature status
+
 ## Remote Synchronization
 
 **Push Manifest**:
@@ -89,8 +93,24 @@ _Avoid_: Local commit UUID, temporary commit hash
 ## Security & Authentication
 
 **Principal**:
-A unique identity identifier in FlairHub, represented by a Solana base58 wallet address, a Google OAuth subject (`google:<sub>`), or an SSH key fingerprint (`ssh:SHA256:<digest>`).
+A unique, immutable identity identifier in FlairHub, represented by a Solana base58 wallet address, a Google OAuth subject (`google:<sub>`), an SSH key fingerprint (`ssh:SHA256:<digest>`), or a local account identifier (`local:<uuid>`).
 _Avoid_: Account ID, user token
+
+**Local Credential**:
+A username-and-password authentication identity linked to a User and backed by a verified email address for sign-in and account recovery.
+_Avoid_: Password account, basic auth, native login
+
+**Refresh Token**:
+A long-lived, revocable, single-use credential used to mint a fresh Session Token without re-entering credentials, rotating on every use within a session family.
+_Avoid_: Persistent session, remember-me token, long-lived JWT
+
+**Email Verification Token**:
+A short-lived, single-use proof sent to an email address to confirm ownership during registration or an email change.
+_Avoid_: Activation code, signup link, confirm token
+
+**Password Reset Token**:
+A short-lived, single-use proof sent to a verified email address authorizing a User to set a new password and revoke existing sessions.
+_Avoid_: Recovery link, reset code, forgot-password token
 
 **Auth Session**:
 A time-bounded authenticated period granted to a Principal by FlairHub, governed by the cryptographic expiration embedded in its Session Token.
