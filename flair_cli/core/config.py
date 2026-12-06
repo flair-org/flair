@@ -31,14 +31,24 @@ ALLOWED_BASE_MODEL_EXTENSIONS = [
 # Used strictly as a fallback when a token has no embedded expiration claim.
 DEFAULT_SESSION_TIMEOUT_MINUTES = 30
 
+# Canonical default CLI SSH Auth Session lifetime in minutes (15 min = 900s),
+# aligned with flairhub-backend config.auth.cliSshSessionExpirySeconds /
+# CLI_SSH_JWT_EXPIRES_IN_SECONDS=900. Used as the fallback for SSH-minted
+# Session Tokens when no embedded JWT `exp` claim is present.
+DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES = 15
+
 
 class FlairConfig(BaseModel):
     api_base_url: Optional[str] = "https://flair-test-backend.onrender.com/"
     auth_url: Optional[str] = "https://flairhub-frontend.netlify.app/signin"
-    # Fallback session timeout in minutes for opaque/non-JWT tokens (default 30 min)
+    # Fallback session timeout in minutes for opaque/non-JWT browser tokens (default 30 min)
     session_timeout_minutes: Optional[int] = DEFAULT_SESSION_TIMEOUT_MINUTES
+    # Fallback session timeout in minutes for CLI SSH-minted tokens (default 15 min = 900s)
+    cli_ssh_session_timeout_minutes: Optional[int] = DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
     # Legacy fallback in hours retained for backwards compatibility with older config.yaml files
     session_timeout_hours: Optional[float] = None
+    # Optional explicit path to the Flair SSH Auth Key (defaults to ~/.ssh/id_ed25519_flair)
+    ssh_key_path: Optional[str] = None
 
 
 def get_fallback_session_timeout_minutes(cfg: FlairConfig) -> int:
@@ -48,6 +58,46 @@ def get_fallback_session_timeout_minutes(cfg: FlairConfig) -> int:
     if cfg.session_timeout_hours is not None and cfg.session_timeout_hours > 0:
         return max(1, int(round(float(cfg.session_timeout_hours) * 60)))
     return DEFAULT_SESSION_TIMEOUT_MINUTES
+
+
+def get_fallback_cli_ssh_session_timeout_minutes(cfg: Optional[FlairConfig] = None) -> int:
+    """Resolve positive CLI SSH Auth Session TTL fallback in minutes (default 15 min / 900s)."""
+    env_seconds = os.environ.get("CLI_SSH_JWT_EXPIRES_IN_SECONDS")
+    if env_seconds:
+        try:
+            parsed = float(env_seconds)
+            if parsed > 0:
+                return max(1, int(round(parsed / 60)))
+        except ValueError:
+            pass
+    active_cfg = cfg if cfg is not None else load_config()
+    if (
+        active_cfg.cli_ssh_session_timeout_minutes is not None
+        and active_cfg.cli_ssh_session_timeout_minutes > 0
+    ):
+        return int(active_cfg.cli_ssh_session_timeout_minutes)
+    return DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
+
+
+def resolve_ssh_key_path(
+    key_path_override: Optional[str] = None,
+    cfg: Optional[FlairConfig] = None,
+) -> Path:
+    """Resolve Flair SSH Auth Key path with deterministic precedence:
+    1. Explicit CLI flag (--key-path)
+    2. FLAIR_SSH_KEY_PATH environment variable
+    3. ssh_key_path in ~/.flair/config.yaml
+    4. Default ~/.ssh/id_ed25519_flair
+    """
+    if key_path_override:
+        return Path(key_path_override).expanduser()
+    env_path = os.environ.get("FLAIR_SSH_KEY_PATH")
+    if env_path:
+        return Path(env_path).expanduser()
+    active_cfg = cfg if cfg is not None else load_config()
+    if active_cfg.ssh_key_path:
+        return Path(active_cfg.ssh_key_path).expanduser()
+    return Path.home() / ".ssh" / "id_ed25519_flair"
 
 def get_config_dir() -> Path:
     """Resolve config directory from FLAIR_CONFIG_DIR / FLAIR_HOME or ~/.flair."""

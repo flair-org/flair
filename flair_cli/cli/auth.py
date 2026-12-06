@@ -1,14 +1,16 @@
 """
-Auth commands (browser provider selection plus SSH key setup helpers).
+Auth commands (SSH challenge-response long-term CLI auth, browser onboarding/fallback,
+and SSH Auth Key lifecycle management).
 
-Design: The CLI starts a temporary local HTTP callback server, opens the browser with the
-auth URL + cli_redirect parameter. The frontend signs the user in, then redirects back to
-the CLI's callback URL with the session token. The CLI captures the token and saves it.
-
-Session tokens are cached in ~/.flair/session.json. Embedded token expiration (JWT `exp`
-claim or `universal` wallet `Expiration Time`) is the single source of truth for Auth Session
-validity; configured `session_timeout_minutes` (default 30 min) is strictly a fallback for
-opaque tokens without an embedded expiration.
+Design:
+- Primary CLI auth: SSH Key Challenge-Response (`POST /auth/ssh/challenge` ->
+  `flair-ssh-auth-v1` Ed25519 sign -> `POST /auth/ssh/verify`), minting short-lived
+  15-minute canonical Session Tokens that auto-renew transparently while `session.json`
+  has `auth_method == "ssh"`.
+- Initial onboarding / fallback: Browser sign-in via local callback server (Google OAuth2
+  or Solana wallet), issuing a 30-minute Session Token (`auth_method == "browser"`).
+- Strict logout invariant: `flair auth logout` removes `~/.flair/session.json`; subsequent
+  commands NEVER silently auto-authenticate when logged out or when a browser session expires.
 """
 from __future__ import annotations
 from typing import Optional
@@ -30,6 +32,7 @@ import json
 from ..core import session as session_mod
 from ..core import config as config_mod
 from ..core import ssh as ssh_mod
+from ..core import auth_providers as auth_providers_mod
 from ..api.client import verify_auth
 from ..api.utils import _client_with_auth
 from .utils.errors import handle_cli_exception
@@ -79,10 +82,51 @@ def _get_auth_url(auth_url_override: str | None = None) -> str:
 
 
 def _resolve_ssh_key_path(key_path_override: str | None = None) -> Path:
-    if key_path_override:
-        return Path(key_path_override).expanduser()
+    return config_mod.resolve_ssh_key_path(key_path_override=key_path_override)
 
-    return ssh_mod.default_ssh_key_path()
+
+@ssh_app.command("keygen")
+def ssh_keygen(
+    key_path: str = typer.Option(None, "--key-path", help="SSH private key path to create"),
+    passphrase: str = typer.Option(None, "--passphrase", help="Optional passphrase to encrypt the SSH key", hide_input=True),
+    no_passphrase: bool = typer.Option(False, "--no-passphrase", help="Generate an unencrypted SSH key (ideal for headless GPU servers)"),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite an existing SSH key at the target path"),
+    label: str = typer.Option(None, "--label", help="Suggested machine label for remote registration (defaults to hostname)"),
+):
+    """Generate a local Flair Ed25519 SSH Auth Key offline (no backend login required).
+
+    Ideal for headless remote GPU servers: run `flair auth ssh keygen` on the remote
+    machine, then register the printed public key from any authenticated CLI via
+    `flair auth ssh add`.
+    """
+    resolved_key_path = _resolve_ssh_key_path(key_path)
+    machine_label = (label or ssh_mod.default_machine_label()).strip()
+
+    if not no_passphrase and passphrase is None:
+        passphrase = typer.prompt("Enter SSH key passphrase", hide_input=True, confirmation_prompt=True)
+
+    if no_passphrase:
+        passphrase = None
+
+    try:
+        metadata = ssh_mod.generate_ssh_keypair(resolved_key_path, passphrase=passphrase, overwrite=overwrite)
+    except FileExistsError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        console.print(f"[red]Failed to generate SSH key: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    console.print("[green]✓ Local Flair SSH Auth Key generated[/green]")
+    console.print(f"[dim]Private key:[/dim] {metadata.key_path}")
+    console.print(f"[dim]Public key:[/dim]  {metadata.public_key_path}")
+    console.print(f"[dim]Fingerprint:[/dim] {metadata.principal}")
+    console.print("\n[bold]Public key (register this from any authenticated Flair CLI):[/bold]")
+    console.print(metadata.public_key)
+    console.print("\n[dim]Run on an already-authenticated machine:[/dim]")
+    console.print(f'  flair auth ssh add --public-key "{metadata.public_key}" --label "{machine_label}"')
+    console.print("[dim]Then on this machine run:[/dim]")
+    console.print("  flair auth login --ssh")
 
 
 @ssh_app.command("setup")
@@ -91,13 +135,15 @@ def ssh_setup(
     passphrase: str = typer.Option(None, "--passphrase", help="Optional passphrase to encrypt the SSH key", hide_input=True),
     no_passphrase: bool = typer.Option(False, "--no-passphrase", help="Generate an unencrypted SSH key"),
     overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite an existing SSH key at the target path"),
+    label: str = typer.Option(None, "--label", help="Machine label stored with this SSH Auth Key (defaults to hostname)"),
 ):
-    """Generate or register the SSH key used for Flair commit signing.
+    """Generate and register a Flair SSH Auth Key for long-term CLI auth and commit signing.
 
-    By default this creates a dedicated Flair key at ~/.ssh/id_ed25519_flair and
-    registers the public key with the Flair backend.
+    By default this creates a dedicated Flair key at ~/.ssh/id_ed25519_flair, registers
+    the public key with FlairHub, and binds your local CLI session to SSH auto-renewal.
     """
     resolved_key_path = _resolve_ssh_key_path(key_path)
+    machine_label = (label or ssh_mod.default_machine_label()).strip()
 
     if not no_passphrase and passphrase is None:
         passphrase = typer.prompt("Enter SSH key passphrase", hide_input=True, confirmation_prompt=True)
@@ -118,7 +164,7 @@ def ssh_setup(
         with _client_with_auth() as client:
             response = client.post(
                 "/api/user/keys",
-                json={"publicKey": metadata.public_key},
+                json={"publicKey": metadata.public_key, "label": machine_label},
             )
             response.raise_for_status()
             registered_key = response.json().get("data", {})
@@ -131,10 +177,146 @@ def ssh_setup(
     console.print("[green]✓ SSH key setup complete[/green]")
     console.print(f"[dim]Private key:[/dim] {metadata.key_path}")
     console.print(f"[dim]Public key:[/dim] {metadata.public_key_path}")
+    console.print(f"[dim]Label:[/dim] {registered_key.get('label') or machine_label}")
     console.print(f"[dim]Flair principal:[/dim] {metadata.principal}")
     if registered_key.get("fingerprint"):
         console.print(f"[dim]Backend fingerprint:[/dim] {registered_key.get('fingerprint')}")
-    console.print("[dim]Next:[/dim] run flair auth ssh env to get ssh-agent activation instructions.")
+
+    # Immediately bind the local CLI session to SSH auto-renewal when possible
+    # (unencrypted keys bind silently; encrypted keys bind seamlessly once loaded in ssh-agent).
+    try:
+        bound_session = auth_providers_mod.authenticate_with_ssh_key(
+            key_path=resolved_key_path,
+            interactive=False,
+            save=True,
+        )
+        console.print(
+            f"[green]✓ Long-term SSH CLI authentication enabled[/green] "
+            f"[dim](principal: {bound_session.principal}, auto-renewing 15-min Session Token)[/dim]"
+        )
+    except auth_providers_mod.SshKeyPassphraseRequiredError:
+        console.print(
+            "[dim]Next:[/dim] run 'flair auth ssh env' to load your encrypted key into ssh-agent, "
+            "then run 'flair auth login --ssh' to activate silent auto-renewal."
+        )
+    except Exception:
+        console.print(
+            "[dim]Next:[/dim] run 'flair auth ssh env' to load your key into ssh-agent, "
+            "or 'flair auth login' to switch to long-term SSH authentication."
+        )
+
+
+@ssh_app.command("add")
+def ssh_add(
+    public_key: str = typer.Option(None, "--public-key", help="OpenSSH ssh-ed25519 public key string to register"),
+    public_key_file: Path = typer.Option(None, "--public-key-file", help="Path to a .pub file containing an ssh-ed25519 public key"),
+    label: str = typer.Option(None, "--label", help="Machine label for this key (e.g. 'gpu-box-1')"),
+):
+    """Register an SSH Auth Key public key with FlairHub (supports headless remote machines)."""
+    resolved_pub: Optional[str] = None
+    if public_key:
+        resolved_pub = public_key.strip()
+    elif public_key_file:
+        expanded = public_key_file.expanduser()
+        if not expanded.exists():
+            console.print(f"[red]Public key file not found: {expanded}[/red]")
+            raise typer.Exit(code=1)
+        resolved_pub = expanded.read_text(encoding="utf-8").strip()
+    else:
+        default_pub = Path(f"{_resolve_ssh_key_path(None)}.pub")
+        if default_pub.exists():
+            resolved_pub = default_pub.read_text(encoding="utf-8").strip()
+
+    if not resolved_pub:
+        console.print("[red]Provide --public-key or --public-key-file (or generate a default key first).[/red]")
+        raise typer.Exit(code=1)
+
+    payload: dict[str, str] = {"publicKey": resolved_pub}
+    if label and label.strip():
+        payload["label"] = label.strip()
+
+    try:
+        with _client_with_auth() as client:
+            response = client.post("/api/user/keys", json=payload)
+            response.raise_for_status()
+            registered = response.json().get("data", {})
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        handle_cli_exception(exc, context="SSH key registration", endpoint="/user/keys", default_exit_code=1)
+
+    console.print("[green]✓ SSH Auth Key registered[/green]")
+    if registered.get("id"):
+        console.print(f"[dim]Key ID:[/dim] {registered['id']}")
+    if registered.get("label"):
+        console.print(f"[dim]Label:[/dim] {registered['label']}")
+    if registered.get("fingerprint"):
+        console.print(f"[dim]Fingerprint:[/dim] {registered['fingerprint']}")
+
+
+@ssh_app.command("list")
+def ssh_list():
+    """List all SSH Auth Keys registered to your FlairHub account."""
+    try:
+        with _client_with_auth() as client:
+            response = client.get("/api/user/keys")
+            response.raise_for_status()
+            keys = response.json().get("data", [])
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        handle_cli_exception(exc, context="List SSH keys", endpoint="/user/keys", default_exit_code=1)
+
+    if not keys:
+        console.print("[yellow]No SSH Auth Keys registered. Run 'flair auth ssh setup' to register one.[/yellow]")
+        return
+
+    table = Table(title="Registered Flair SSH Auth Keys")
+    table.add_column("ID", style="dim")
+    table.add_column("Label", style="cyan")
+    table.add_column("Fingerprint", style="green")
+    table.add_column("Created", style="dim")
+    table.add_column("Last Used", style="dim")
+
+    for item in keys:
+        table.add_row(
+            str(item.get("id") or "-"),
+            str(item.get("label") or "-"),
+            str(item.get("fingerprint") or "-"),
+            str(item.get("createdAt") or "-"),
+            str(item.get("lastUsedAt") or "never"),
+        )
+
+    console.print(table)
+
+
+@ssh_app.command("revoke")
+def ssh_revoke(
+    key_id_or_fingerprint: str = typer.Argument(..., help="Registered SSH key ID or SHA256 fingerprint to revoke"),
+):
+    """Revoke a registered SSH Auth Key from your FlairHub account."""
+    clean_target = key_id_or_fingerprint.strip()
+    if clean_target.lower().startswith("ssh:"):
+        clean_target = clean_target[4:].strip()
+
+    try:
+        with _client_with_auth() as client:
+            response = client.delete(f"/api/user/keys/{clean_target}")
+            response.raise_for_status()
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        handle_cli_exception(exc, context="Revoke SSH key", endpoint="/user/keys", default_exit_code=1)
+
+    # If the revoked key matches this machine's active SSH session, clear local session immediately.
+    raw_session = session_mod.load_session_raw()
+    if raw_session and raw_session.auth_method == "ssh" and raw_session.ssh_fingerprint:
+        active_fp = auth_providers_mod.normalize_ssh_fingerprint(raw_session.ssh_fingerprint)
+        if active_fp == auth_providers_mod.normalize_ssh_fingerprint(clean_target):
+            session_mod.clear_session()
+            console.print("[dim]Local SSH-bound session cleared.[/dim]")
+
+    console.print(f"[green]✓ Revoked SSH Auth Key:[/green] {clean_target}")
 
 
 @ssh_app.command("env")
@@ -409,11 +591,13 @@ def _browser_login(
                     token=CallbackHandler.token,
                     principal=CallbackHandler.principal,
                     wallet_address=CallbackHandler.wallet,
-                    expires_at=expires_at_str
+                    expires_at=expires_at_str,
+                    auth_method="browser",
                 )
                 session_mod.save_session(s)
                 console.print("✓ [bold green]Login successful[/bold green]")
                 console.print(f"Principal: [bold]{CallbackHandler.principal}[/bold]")
+                console.print(f"Auth method: [dim]browser[/dim]")
                 console.print(f"Session expires at: [dim]{expires_at_str}[/dim]")
                 return
             
@@ -438,13 +622,95 @@ def _browser_login(
         raise typer.Exit(code=1)
 
 
+def _ssh_login(
+    key_path: str | None,
+    force: bool,
+    fallback_to_browser: bool = False,
+    auth_url: str | None = None,
+    open_browser: bool = True,
+):
+    """Authenticate via SSH Key Challenge-Response and bind long-term auto-renewal."""
+    if not force:
+        existing_session = session_mod.load_session(auto_renew=False)
+        if existing_session:
+            console.print("✓ [bold green]You are already logged in[/bold green]")
+            console.print(f"Principal: [bold]{existing_session.principal or existing_session.wallet_address}[/bold]")
+            console.print(f"Auth method: [dim]{existing_session.auth_method}[/dim]")
+            console.print(f"Session expires at: {existing_session.expires_at}")
+            console.print("[dim]Use --force to re-authenticate[/dim]")
+            return
+
+    resolved_key_path = _resolve_ssh_key_path(key_path)
+    try:
+        s = auth_providers_mod.authenticate_with_ssh_key(key_path=resolved_key_path, save=True)
+        console.print("✓ [bold green]Login successful (SSH auto-renew enabled)[/bold green]")
+        console.print(f"Principal: [bold]{s.principal or s.wallet_address}[/bold]")
+        if s.ssh_fingerprint:
+            console.print(f"SSH key: [dim]{s.ssh_fingerprint}[/dim]")
+        console.print(f"Session token expires at: [dim]{s.expires_at} (auto-renews transparently)[/dim]")
+        return
+    except auth_providers_mod.SshKeyRevokedError as exc:
+        if fallback_to_browser:
+            console.print(
+                f"[yellow]Local SSH key at {resolved_key_path} is not registered on FlairHub ({exc}). "
+                "Falling back to browser sign-in...[/yellow]"
+            )
+            return _browser_login(auth_url=auth_url, open_browser=open_browser, force=force)
+        console.print(f"[bold red]SSH authentication failed:[/bold red] {exc}")
+        console.print(
+            "[yellow]Register this key first via 'flair auth ssh setup' (on an interactive machine) "
+            "or 'flair auth ssh add --public-key ...' (from an authenticated machine).[/yellow]"
+        )
+        raise typer.Exit(code=2)
+    except auth_providers_mod.SshKeyNotFoundError as exc:
+        console.print(f"[bold red]SSH key not found:[/bold red] {exc}")
+        console.print("[yellow]Run 'flair auth ssh setup' or 'flair auth ssh keygen' to create a Flair SSH Auth Key.[/yellow]")
+        raise typer.Exit(code=1)
+    except auth_providers_mod.SshKeyPassphraseRequiredError as exc:
+        console.print(f"[bold red]SSH authentication failed:[/bold red] {exc}")
+        raise typer.Exit(code=2)
+    except auth_providers_mod.SshAuthError as exc:
+        console.print(f"[bold red]SSH authentication failed:[/bold red] {exc}")
+        raise typer.Exit(code=2)
+    except Exception as exc:
+        handle_cli_exception(exc, context="SSH login", endpoint="/auth/ssh/verify", default_exit_code=2)
+
+
 @app.command("login")
 def login(
     auth_url: str = typer.Option(None, "--auth-url", help="Shared authentication frontend URL"),
     no_browser: bool = typer.Option(False, "--no-browser", help="Print the login URL instead of opening a browser"),
     force: bool = typer.Option(False, "--force", help="Force re-authentication even if valid session exists"),
+    ssh: bool = typer.Option(False, "--ssh", help="Authenticate via local Flair SSH Auth Key challenge-response"),
+    browser: bool = typer.Option(False, "--browser", help="Force browser sign-in even if a local Flair SSH key exists"),
+    key_path: str = typer.Option(None, "--key-path", help="Explicit SSH private key path for SSH login"),
 ):
-    """Open the shared sign-in page and let the user choose an authentication provider."""
+    """Authenticate with FlairHub.
+
+    Automatically detects a local Flair SSH Auth Key (~/.ssh/id_ed25519_flair or
+    FLAIR_SSH_KEY_PATH / config.ssh_key_path) to sign in silently with long-term
+    auto-renewal. Falls back to browser sign-in (Google / Phantom wallet) when no
+    registered local SSH key is found, or when --browser is passed.
+    """
+    if ssh and browser:
+        console.print("[bold red]Cannot combine --ssh and --browser.[/bold red]")
+        raise typer.Exit(code=1)
+
+    if ssh:
+        return _ssh_login(key_path=key_path, force=force, fallback_to_browser=False)
+
+    explicit_browser = browser or no_browser or bool(auth_url)
+    if not explicit_browser:
+        detected_key = ssh_mod.find_local_flair_ssh_key(key_path_override=key_path)
+        if detected_key is not None:
+            return _ssh_login(
+                key_path=str(detected_key),
+                force=force,
+                fallback_to_browser=True,
+                auth_url=auth_url,
+                open_browser=not no_browser,
+            )
+
     return _browser_login(auth_url=auth_url, open_browser=not no_browser, force=force)
 
 
@@ -458,9 +724,10 @@ def status(
 ):
     """Show auth status, verifying live against the backend unless --offline is set."""
     had_session_file = session_mod.has_stored_session_file()
-    s = session_mod.load_session()
-    if not s:
+    raw_session = session_mod.load_session_raw()
+    if raw_session is None:
         if had_session_file:
+            session_mod.clear_session()
             console.print(
                 "Not logged in (session expired — run 'flair auth login')",
                 style="red",
@@ -469,13 +736,57 @@ def status(
         console.print("Not logged in", style="yellow")
         raise typer.Exit(code=0)
 
-    principal = s.principal or s.wallet_address
+    is_ssh = raw_session.auth_method == "ssh"
+    method_label = "ssh (auto-renew)" if is_ssh else raw_session.auth_method
+
     if offline:
+        s = session_mod.load_session(auto_renew=False)
+        if not s:
+            if is_ssh:
+                principal = raw_session.principal or raw_session.wallet_address
+                fp_note = f", key: {raw_session.ssh_fingerprint}" if raw_session.ssh_fingerprint else ""
+                console.print(
+                    f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} "
+                    f"(cached token expired: {raw_session.expires_at}; will auto-renew online) "
+                    "[yellow](offline check only)[/yellow]",
+                    style="green",
+                )
+                return
+            console.print(
+                "Not logged in (session expired — run 'flair auth login')",
+                style="red",
+            )
+            raise typer.Exit(code=2)
+
+        principal = s.principal or s.wallet_address
+        fp_note = f", key: {s.ssh_fingerprint}" if s.ssh_fingerprint else ""
         console.print(
-            f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}) [yellow](offline check only)[/yellow]",
+            f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} "
+            f"(expires: {s.expires_at}) [yellow](offline check only)[/yellow]",
             style="green",
         )
         return
+
+    s = session_mod.load_session(auto_renew=True)
+    if not s:
+        if is_ssh and session_mod.has_stored_session_file():
+            # SSH binding preserved (e.g. offline/network or passphrase unavailable during renewal)
+            principal = raw_session.principal or raw_session.wallet_address
+            console.print(
+                f"Logged in as [bold]{principal}[/bold] via {method_label} "
+                f"(cached token expired: {raw_session.expires_at}) "
+                "[yellow](offline — could not auto-renew with backend)[/yellow]",
+                style="green",
+            )
+            return
+        console.print(
+            "Not logged in (session expired — run 'flair auth login')",
+            style="red",
+        )
+        raise typer.Exit(code=2)
+
+    principal = s.principal or s.wallet_address
+    fp_note = f", key: {s.ssh_fingerprint}" if s.ssh_fingerprint else ""
 
     try:
         with _client_with_auth() as client:
@@ -488,14 +799,17 @@ def status(
             )
             raise typer.Exit(code=2)
         if 200 <= resp.status_code < 300:
+            # Reload in case FlairAutoRenewAuth silently renewed during the request
+            refreshed = session_mod.load_session(auto_renew=False) or s
             console.print(
-                f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}, verified with backend)",
+                f"Logged in as [bold]{refreshed.principal or refreshed.wallet_address}[/bold] "
+                f"via {method_label}{fp_note} (expires: {refreshed.expires_at}, verified with backend)",
                 style="green",
             )
             return
         # Non-401 server errors (e.g. 5xx wake-up/outage): keep valid local session and warn
         console.print(
-            f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}) "
+            f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} (expires: {s.expires_at}) "
             f"[yellow](offline — backend returned HTTP {resp.status_code})[/yellow]",
             style="green",
         )
@@ -503,7 +817,7 @@ def status(
         raise
     except (httpx.RequestError, httpx.TimeoutException):
         console.print(
-            f"Logged in as [bold]{principal}[/bold] (expires: {s.expires_at}) "
+            f"Logged in as [bold]{principal}[/bold] via {method_label}{fp_note} (expires: {s.expires_at}) "
             "[yellow](offline — could not verify with backend)[/yellow]",
             style="green",
         )
@@ -511,6 +825,6 @@ def status(
 
 @app.command("logout")
 def logout():
-    """Logout and clear local session token."""
+    """Logout and clear local session token (disables SSH auto-renewal until next login)."""
     session_mod.clear_session()
     console.print("Logged out and session cleared", style="green")

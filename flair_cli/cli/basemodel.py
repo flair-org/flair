@@ -57,30 +57,39 @@ def _check_base_model_exists(repo_hash: str) -> tuple[bool, str | None]:
 
 def _check_user_authorization(repo_hash: str) -> bool:
     """Check if current user is owner or admin of the repository.
-    
+
+    Supports any canonical identity attached to the active Auth Session
+    (Google principal, Solana wallet address, or linked identities from SSH auth).
+
     Returns:
         True if user is authorized (owner or admin), False otherwise
     """
     try:
-        # Get current user's wallet address
         session = load_session()
-        if not session or not session.wallet_address:
+        if not session:
             return False
-        
-        user_wallet = session.wallet_address
-        
+
+        user_identities = {
+            ident
+            for ident in (session.principal, session.wallet_address)
+            if isinstance(ident, str) and ident.strip()
+        }
+        if not user_identities:
+            return False
+
         # Get repository details
         repo = api_client.get_repo_by_hash(repo_hash)
-        
+
         # Check if user is owner
-        if repo.get("ownerAddress") == user_wallet:
+        owner_address = repo.get("ownerAddress")
+        if owner_address and owner_address in user_identities:
             return True
-        
+
         # Check if user is admin
-        admin_ids = repo.get("adminIds", [])
-        if user_wallet in admin_ids:
+        admin_ids = set(repo.get("adminIds") or [])
+        if user_identities.intersection(admin_ids):
             return True
-        
+
         return False
     except Exception:
         return False

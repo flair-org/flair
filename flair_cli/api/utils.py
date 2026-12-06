@@ -1,13 +1,21 @@
 import os
 import httpx
 from ..core.config import load_config
-from ..core.session import load_session
+from ..core.session import clear_session, load_session, load_session_raw
+from ..core.auth_providers import (
+    SshKeyRevokedError,
+    get_auth_provider,
+    renew_ssh_session,
+    resolve_env_pat_token,
+)
 
 _cfg = load_config()
 
+
 def _base_url() -> str:
     """Resolve API base URL from env or config."""
-    return __import__("os").environ.get("FLAIR_API_BASE") or _cfg.api_base_url or "http://localhost:2112"
+    return os.environ.get("FLAIR_API_BASE") or _cfg.api_base_url or "http://localhost:2112"
+
 
 def _get_timeout() -> float:
     """Resolve API request timeout in seconds from env (FLAIR_REQUEST_TIMEOUT / FLAIR_TIMEOUT) or default to 30.0."""
@@ -19,10 +27,60 @@ def _get_timeout() -> float:
             pass
     return 30.0
 
+
+class FlairAutoRenewAuth(httpx.Auth):
+    """Pluggable httpx.Auth handler supporting silent single-retry SSH session renewal
+    and reserved future HTTPS PAT (`FLAIR_TOKEN`) headers.
+
+    Strict invariants:
+    - Never auto-authenticates when `session.json` is absent (e.g. after `flair auth logout`).
+    - Never auto-authenticates expired browser sessions via SSH.
+    - Retries a mid-flight HTTP 401 at most once, and only when `auth_method == "ssh"`.
+    - If renewal itself fails with 401 (revoked key), clears `session.json` and stops retrying.
+    """
+
+    def auth_flow(self, request: httpx.Request):
+        pat_token = resolve_env_pat_token()
+        if pat_token:
+            request.headers["Authorization"] = f"Bearer {pat_token}"
+            yield request
+            return
+
+        session = load_session(auto_renew=True)
+        if session and session.token:
+            request.headers["Authorization"] = f"Bearer {session.token}"
+
+        response = yield request
+
+        if response.status_code == 401:
+            raw_session = load_session_raw()
+            if raw_session and get_auth_provider(raw_session.auth_method).can_auto_renew(raw_session):
+                try:
+                    renewed = renew_ssh_session(raw_session)
+                except SshKeyRevokedError:
+                    clear_session()
+                    return
+                except Exception:
+                    return
+
+                if renewed and renewed.token:
+                    request.headers["Authorization"] = f"Bearer {renewed.token}"
+                    yield request
+
+
 def _client_with_auth() -> httpx.Client:
-    """Create HTTP client with authentication headers if session token exists."""
+    """Create HTTP client with pluggable authentication headers and silent SSH auto-renewal."""
     headers = {}
-    session = load_session()
-    if session and session.token:
-        headers["Authorization"] = f"Bearer {session.token}"
-    return httpx.Client(base_url=_base_url(), headers=headers, timeout=_get_timeout())
+    pat_token = resolve_env_pat_token()
+    if pat_token:
+        headers["Authorization"] = f"Bearer {pat_token}"
+    else:
+        session = load_session(auto_renew=True)
+        if session and session.token:
+            headers["Authorization"] = f"Bearer {session.token}"
+    return httpx.Client(
+        base_url=_base_url(),
+        headers=headers,
+        auth=FlairAutoRenewAuth(),
+        timeout=_get_timeout(),
+    )

@@ -147,8 +147,12 @@ def _load_branches() -> list[dict]:
         return []
 
 
-def _can_publish_merge_commit(repo_config: dict, branch_name: str, wallet_address: str) -> tuple[bool, str]:
-    """Check whether current wallet can publish merge checkpoints on target branch."""
+def _can_publish_merge_commit(
+    repo_config: dict,
+    branch_name: str,
+    principal_or_identities: str | set[str],
+) -> tuple[bool, str]:
+    """Check whether the authenticated principal(s) can publish merge checkpoints on target branch."""
     metadata = repo_config.get("metadata", {}) if isinstance(repo_config, dict) else {}
     policy = metadata.get("mergePolicy") or repo_config.get("mergePolicy")
     if not isinstance(policy, dict):
@@ -156,10 +160,15 @@ def _can_publish_merge_commit(repo_config: dict, branch_name: str, wallet_addres
     protected_branches = policy.get("protectedBranches") or []
     if protected_branches and branch_name not in protected_branches:
         return True, ""
-    authorized = policy.get("authorizedMergers") or policy.get("authorizedWallets") or []
+    authorized = set(policy.get("authorizedMergers") or policy.get("authorizedWallets") or [])
     if not authorized:
         return False, "Merge checkpoints are protected but no authorized mergers are configured."
-    if wallet_address not in authorized:
+    identities = (
+        {principal_or_identities}
+        if isinstance(principal_or_identities, str)
+        else set(principal_or_identities)
+    )
+    if not identities.intersection(authorized):
         return False, "Permission denied. Merge checkpoints require maintainer access."
     return True, ""
 
@@ -293,6 +302,14 @@ def push(
         console.print(f"\n[cyan]Target branch: {target_branch_name}[/cyan]")
         
         current_session = session.load_session()
+        user_identities = {
+            ident
+            for ident in (
+                current_session.principal if current_session else None,
+                current_session.wallet_address if current_session else None,
+            )
+            if isinstance(ident, str) and ident.strip()
+        }
         user_principal = current_session.principal or current_session.wallet_address if current_session else None
         if not current_session or not user_principal:
             console.print("[red]Authenticated principal not found. Run 'flair auth login'.[/red]")
@@ -303,7 +320,7 @@ def push(
             merged_parents = c_data.get("mergedParentHashes")
             is_merge = bool(merged_parents) or c_data.get("status") == "MERGER"
             if is_merge:
-                allowed, denial_reason = _can_publish_merge_commit(repo_config, target_branch_name, wallet_address)
+                allowed, denial_reason = _can_publish_merge_commit(repo_config, target_branch_name, user_identities)
                 if not allowed:
                     console.print(f"[red]✗ Commit {idx}: {denial_reason}[/red]")
                     raise typer.Exit(code=2)
@@ -556,7 +573,7 @@ def push(
             is_merge_commit = bool(merged_parent_hashes) or c_data.get("status") == "MERGER"
 
             if is_merge_commit:
-                allowed, denial_reason = _can_publish_merge_commit(repo_config, target_branch_name, wallet_address)
+                allowed, denial_reason = _can_publish_merge_commit(repo_config, target_branch_name, user_identities)
                 if not allowed:
                     console.print(f"[red]✗ Commit {idx}: {denial_reason}[/red]")
                     raise typer.Exit(code=2)
@@ -909,6 +926,14 @@ def seqpush(
         console.print(f"[cyan]Pushing {len(commits_to_push)} commit(s) sequentially (5-step RPCs)...[/cyan]\n")
 
         current_session = session.load_session()
+        user_identities = {
+            ident
+            for ident in (
+                current_session.principal if current_session else None,
+                current_session.wallet_address if current_session else None,
+            )
+            if isinstance(ident, str) and ident.strip()
+        }
         user_principal = current_session.principal or current_session.wallet_address if current_session else None
         if not current_session or not user_principal:
             console.print("[red]Authenticated principal not found. Run 'flair auth login'.[/red]")
@@ -951,7 +976,7 @@ def seqpush(
             is_merge_commit = bool(merged_parent_hashes) or commit_data.get("status") == "MERGER"
 
             if is_merge_commit:
-                allowed, denial_reason = _can_publish_merge_commit(repo_config, target_branch_name, wallet_address)
+                allowed, denial_reason = _can_publish_merge_commit(repo_config, target_branch_name, user_identities)
                 if not allowed:
                     console.print(f"[red]✗ Commit {idx}: {denial_reason}[/red]")
                     raise typer.Exit(code=2)

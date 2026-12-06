@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from .config import resolve_ssh_key_path
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,47 @@ class SSHSetupMetadata:
 def default_ssh_key_path() -> Path:
     """Return the default Flair SSH key path."""
     return Path.home() / ".ssh" / "id_ed25519_flair"
+
+
+def default_machine_label() -> str:
+    """Return a clean default machine label for registering SSH Auth Keys."""
+    try:
+        host = socket.gethostname().strip()
+        if host:
+            return host[:128]
+    except Exception:
+        pass
+    return "flair-cli"
+
+
+def find_local_flair_ssh_key(key_path_override: Optional[str] = None) -> Optional[Path]:
+    """Return the resolved Flair SSH Auth Key path if it exists locally, else None."""
+    try:
+        candidate = resolve_ssh_key_path(key_path_override=key_path_override)
+        if candidate.exists():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def read_public_key_and_fingerprint(key_path: Path) -> tuple[str, str]:
+    """Read the OpenSSH public key alongside `key_path` and return (public_key, 'ssh:SHA256:...')."""
+    pub_path = Path(f"{key_path}.pub")
+    if pub_path.exists():
+        public_key = pub_path.read_text(encoding="utf-8").strip()
+        if public_key:
+            return public_key, _compute_fingerprint_from_public_key(public_key)
+
+    # Fallback: derive public key from unencrypted private key file
+    from cryptography.hazmat.primitives import serialization
+
+    private_key = serialization.load_ssh_private_key(key_path.read_bytes(), password=None)
+    public_key = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH,
+    ).decode("utf-8")
+    return public_key, _compute_fingerprint_from_public_key(public_key)
 
 
 def _compute_fingerprint_from_public_key(public_key_openssh: str) -> str:

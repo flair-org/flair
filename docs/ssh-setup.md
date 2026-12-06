@@ -1,23 +1,45 @@
 # SSH Setup Guide
 
-Flair uses standard SSH Ed25519 keys and the system `ssh-agent` for verifiable commit signing. This guide walks you through generating a dedicated key, activating `ssh-agent`, and verifying signing readiness.
+Flair uses a single per-machine Ed25519 **SSH Auth Key** (`~/.ssh/id_ed25519_flair`) and the system `ssh-agent` for **both long-term CLI authentication** (auto-renewed 15-minute `Session Token`s via `flair-ssh-auth-v1` challenge-response) **and verifiable commit signing**.
 
 ---
 
-## Quick Workflow
+## Quick Workflow (Interactive Workstation)
 
 ```bash
-# 1. Sign in to your Flair account
-flair auth login
+# 1. Initial onboarding via browser (Google or Solana wallet)
+flair auth login --browser
 
-# 2. Generate and register your signing key
-flair auth ssh setup
+# 2. Generate, register (with machine label), and bind SSH auto-renewal
+flair auth ssh setup --label "my-workstation"
 
 # 3. Start ssh-agent and load your key (auto-detects shell)
 flair auth ssh env
 
-# 4. Verify that the key is loaded in memory
+# 4. Verify agent and key readiness
 flair auth ssh status
+```
+
+Once registered, running `flair auth login` automatically detects your local Flair SSH key and authenticates silently without opening a browser.
+
+## Headless Remote GPU Server Workflow
+
+```bash
+# 1. On the headless GPU server (no login or browser required):
+flair auth ssh keygen --no-passphrase --label "gpu-box-1"
+
+# 2. On any already-authenticated Flair CLI, register the printed public key:
+flair auth ssh add --public-key "ssh-ed25519 AAAA..." --label "gpu-box-1"
+
+# 3. Back on the GPU server, sign in via SSH:
+flair auth login --ssh
+```
+
+## Multi-Machine Key Management
+
+```bash
+flair auth ssh list                    # List all registered SSH Auth Keys, labels, and last-used times
+flair auth ssh revoke <id-or-fp>       # Revoke a lost or decommissioned machine's key
 ```
 
 ---

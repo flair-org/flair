@@ -31,7 +31,7 @@ _OPENAPI_ERROR_MAP: dict[str, dict[int, tuple[str, str]]] = {
         ),
         401: (
             "Authentication required to create a repository.",
-            "Run 'flair auth login' to authenticate with your wallet."
+            "Run 'flair auth login' to authenticate."
         ),
         500: (
             "Internal server error occurred while creating the repository.",
@@ -101,7 +101,7 @@ _OPENAPI_ERROR_MAP: dict[str, dict[int, tuple[str, str]]] = {
         ),
         401: (
             "Authentication required to delete a base model.",
-            "Run 'flair auth login' to authenticate with your wallet."
+            "Run 'flair auth login' to authenticate."
         ),
         403: (
             "Permission denied: only repository owners or admins can delete base models.",
@@ -179,7 +179,7 @@ _OPENAPI_ERROR_MAP: dict[str, dict[int, tuple[str, str]]] = {
         ),
         401: (
             "Authentication required to initiate commit session.",
-            "Run 'flair auth login' to authenticate your wallet session."
+            "Run 'flair auth login' to authenticate."
         ),
         403: (
             "Permission denied: writer or contributor role required to push to this branch.",
@@ -325,7 +325,7 @@ _OPENAPI_ERROR_MAP: dict[str, dict[int, tuple[str, str]]] = {
         ),
         401: (
             "Authentication required to register or access SSH keys.",
-            "Run 'flair auth login' to authenticate your wallet before setting up SSH."
+            "Run 'flair auth login' to authenticate before managing SSH keys."
         ),
         404: (
             "User account was not found on the remote server.",
@@ -422,7 +422,7 @@ def format_api_error(
             fix = "Check command parameters and repository configuration."
         elif status_code == 401:
             cause = "Unauthorized: Session is invalid or has expired."
-            fix = "Run 'flair auth login' to authenticate with your wallet."
+            fix = "Run 'flair auth login' to authenticate."
         elif status_code == 403:
             cause = "Forbidden: You do not have permission to perform this action."
             fix = "Verify your account permissions or collaborator role on this repository."

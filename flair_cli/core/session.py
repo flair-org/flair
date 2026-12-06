@@ -20,7 +20,7 @@ from typing import Optional
 
 from pydantic import BaseModel
 
-from .config import DEFAULT_SESSION_TIMEOUT_MINUTES
+from .config import DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES, DEFAULT_SESSION_TIMEOUT_MINUTES
 
 # Match flair_frontend's 10-second clock-skew buffer so near-expired tokens
 # fail fast locally instead of producing mid-flight 401 errors.
@@ -45,12 +45,15 @@ SESSION_PATH = get_session_path()
 
 class Session(BaseModel):
     token: str
-    principal: Optional[str]
-    # SSH-MIGRATION: wallet_address currently holds the authenticated Solana pubkey from
-    # browser login. May be renamed (e.g. signing_identity / ssh_fingerprint) when auth
-    # and commit signing move to SSH; push.py reads this as the commit principal.
-    wallet_address: Optional[str]
-    expires_at: Optional[str]  # ISO 8601 UTC datetime string
+    principal: Optional[str] = None
+    # Linked Solana wallet address (when the User has a WALLET AuthIdentity).
+    # Canonical identity is always `principal`; both are checked uniformly.
+    wallet_address: Optional[str] = None
+    expires_at: Optional[str] = None  # ISO 8601 UTC datetime string
+    # Pluggable auth method seam: "browser" | "ssh" | "pat" (extensible)
+    auth_method: str = "browser"
+    ssh_fingerprint: Optional[str] = None
+    key_path: Optional[str] = None
 
 
 def format_utc_iso(dt: datetime) -> str:
@@ -168,13 +171,19 @@ def is_expiry_passed(
 
 def resolve_session_expiry(
     token: str,
-    fallback_minutes: int = DEFAULT_SESSION_TIMEOUT_MINUTES,
+    fallback_minutes: Optional[int] = None,
+    auth_method: str = "browser",
 ) -> tuple[datetime, bool]:
     """Return (expires_at_utc, is_embedded) preferring the token's embedded expiry."""
     embedded = extract_token_expiry(token)
     if embedded is not None:
         return embedded, True
-    safe_minutes = fallback_minutes if (fallback_minutes and fallback_minutes > 0) else DEFAULT_SESSION_TIMEOUT_MINUTES
+    default_minutes = (
+        DEFAULT_CLI_SSH_SESSION_TIMEOUT_MINUTES
+        if auth_method == "ssh"
+        else DEFAULT_SESSION_TIMEOUT_MINUTES
+    )
+    safe_minutes = fallback_minutes if (fallback_minutes and fallback_minutes > 0) else default_minutes
     return datetime.now(timezone.utc) + timedelta(minutes=safe_minutes), False
 
 
@@ -183,35 +192,73 @@ def has_stored_session_file() -> bool:
     return get_session_path().exists()
 
 
-def load_session() -> Optional[Session]:
-    """Load session from disk. Returns None if session doesn't exist or is expired."""
+def load_session_raw() -> Optional[Session]:
+    """Read session.json from disk without validating expiry or mutating/clearing the file."""
     session_path = get_session_path()
     if not session_path.exists():
         return None
-
     try:
         data = json.loads(session_path.read_text(encoding="utf-8"))
-        session = Session(**data)
-
-        # Authoritative check: embedded token expiry always supersedes local expires_at
-        embedded_exp = extract_token_expiry(session.token)
-        if embedded_exp is not None:
-            if is_expiry_passed(embedded_exp):
-                clear_session()
-                return None
-            session.expires_at = format_utc_iso(embedded_exp)
-            return session
-
-        # Fallback for opaque/non-JWT tokens without embedded expiry
-        if session.expires_at:
-            expires_dt = _parse_iso_utc(session.expires_at)
-            if expires_dt is None or is_expiry_passed(expires_dt):
-                clear_session()
-                return None
-
-        return session
+        return Session(**data)
     except Exception:
         return None
+
+
+def _is_session_token_expired(session: Session) -> tuple[bool, Optional[str]]:
+    """Check whether `session.token` is expired, returning (is_expired, canonical_expires_at)."""
+    embedded_exp = extract_token_expiry(session.token)
+    if embedded_exp is not None:
+        return is_expiry_passed(embedded_exp), format_utc_iso(embedded_exp)
+
+    if session.expires_at:
+        expires_dt = _parse_iso_utc(session.expires_at)
+        if expires_dt is None or is_expiry_passed(expires_dt):
+            return True, session.expires_at
+        return False, format_utc_iso(expires_dt)
+
+    return False, session.expires_at
+
+
+def load_session(auto_renew: bool = True) -> Optional[Session]:
+    """Load active session from disk.
+
+    Strict invariants:
+    - If `session.json` does not exist (e.g., after `flair auth logout`), NEVER auto-authenticate.
+    - If `auth_method == "browser"` (or legacy session without `auth_method`) and expired,
+      auto-clear `session.json` and return `None` (NEVER fall back to SSH auto-auth).
+    - If `auth_method == "ssh"` and expired:
+      - When `auto_renew=True`, silently renew via SSH challenge-response and save the fresh JWT.
+        If the key was revoked on the backend (`401`), clear `session.json` and return `None`.
+        On offline/network or passphrase errors, preserve `session.json` binding and return `None`.
+      - When `auto_renew=False`, return `None` without deleting the SSH binding.
+    - If `auth_method == "pat"` (future HTTPS PAT seam), return active token unless expired.
+    """
+    session = load_session_raw()
+    if session is None:
+        return None
+
+    expired, canonical_exp = _is_session_token_expired(session)
+    if not expired:
+        if canonical_exp:
+            session.expires_at = canonical_exp
+        return session
+
+    if session.auth_method == "ssh":
+        if not auto_renew:
+            return None
+        from .auth_providers import SshKeyRevokedError, renew_ssh_session
+
+        try:
+            return renew_ssh_session(session)
+        except SshKeyRevokedError:
+            clear_session()
+            return None
+        except Exception:
+            return None
+
+    # Browser / non-renewable session: purge stale file and return None
+    clear_session()
+    return None
 
 
 def save_session(session: Session):

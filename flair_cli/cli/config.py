@@ -39,8 +39,15 @@ def view():
     timeout_minutes = config_mod.get_fallback_session_timeout_minutes(cfg)
     table.add_row(
         "session_timeout_minutes",
-        f"{timeout_minutes} (fallback for non-JWT tokens)",
+        f"{timeout_minutes} (fallback)",
         "config",
+    )
+    cli_ssh_timeout_minutes = config_mod.get_fallback_cli_ssh_session_timeout_minutes(cfg)
+    cli_ssh_timeout_source = "env" if os.environ.get("CLI_SSH_JWT_EXPIRES_IN_SECONDS") else "config"
+    table.add_row(
+        "cli_ssh_timeout_min",
+        f"{cli_ssh_timeout_minutes} (CLI SSH)",
+        f"[dim]({cli_ssh_timeout_source})[/dim]",
     )
     hours_display = (
         cfg.session_timeout_hours
@@ -49,9 +56,16 @@ def view():
     )
     table.add_row(
         "session_timeout_hours",
-        f"{hours_display} (legacy alias, fallback for non-JWT tokens)",
+        f"{hours_display} (legacy alias)",
         "config",
     )
+    resolved_key_path = str(config_mod.resolve_ssh_key_path(cfg=cfg))
+    key_source = (
+        "env"
+        if os.environ.get("FLAIR_SSH_KEY_PATH")
+        else ("config" if cfg.ssh_key_path else "default")
+    )
+    table.add_row("ssh_key_path", resolved_key_path, f"[dim]({key_source})[/dim]")
     
     console.print(table)
     console.print(f"\n[dim]Config file: {config_mod.CONFIG_PATH}[/dim]")
@@ -75,9 +89,17 @@ def set_config(
         None,
         help="Fallback session timeout in minutes for opaque/non-JWT tokens (default: 30)",
     ),
+    cli_ssh_session_timeout_minutes: int = typer.Option(
+        None,
+        help="CLI SSH Session Token fallback timeout in minutes (default: 15, matching backend 900s)",
+    ),
     session_timeout_hours: float = typer.Option(
         None,
         help="Legacy alias: fallback session timeout in hours for opaque/non-JWT tokens",
+    ),
+    ssh_key_path: str = typer.Option(
+        None,
+        help="Path to the Flair SSH Auth Key private file (default: ~/.ssh/id_ed25519_flair)",
     ),
 ):
     """Set configuration values in ~/.flair/config.yaml.
@@ -122,6 +144,22 @@ def set_config(
         console.print(f"✓ Set session_timeout_hours = {session_timeout_hours}", style="green")
         changed = True
     
+    if cli_ssh_session_timeout_minutes is not None:
+        if cli_ssh_session_timeout_minutes <= 0:
+            console.print("[red]cli_ssh_session_timeout_minutes must be a positive integer.[/red]")
+            raise typer.Exit(code=1)
+        cfg.cli_ssh_session_timeout_minutes = cli_ssh_session_timeout_minutes
+        console.print(
+            f"✓ Set cli_ssh_session_timeout_minutes = {cli_ssh_session_timeout_minutes}",
+            style="green",
+        )
+        changed = True
+
+    if ssh_key_path:
+        cfg.ssh_key_path = ssh_key_path
+        console.print(f"✓ Set ssh_key_path = {ssh_key_path}", style="green")
+        changed = True
+
     if changed:
         config_mod.save_config(cfg)
         console.print(f"[dim]Config saved to {config_mod.CONFIG_PATH}[/dim]")
