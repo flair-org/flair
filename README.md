@@ -48,7 +48,9 @@ pip install -e .
 
 - [Installation](#installation)
 - [Authentication](#authentication)
-   - [SSH Setup](#ssh-setup)
+   - [How `flair auth login` works (SSH auto-detection)](#how-flair-auth-login-works-ssh-auto-detection)
+   - [Session Status & Strict Logout Semantics](#session-status--strict-logout-semantics)
+   - [SSH Setup (Long-Term CLI Auth & Commit Signing)](#ssh-setup-long-term-cli-auth--commit-signing)
 - [Configuration](#configuration)
 - [Repository Commands](#repository-commands)
    - [Create sample model files](#create-sample-model-files)
@@ -191,7 +193,7 @@ Both `flairhub-backend` and `flair_cli` enforce this exact prefix so an authenti
 
 Flair CLI and `flairhub-backend` structure credential dispatch around a pluggable authentication seam (`auth_method` / `AuthProvider` in the CLI and `resolveAuthStrategy` with reserved `flair_pat_` prefix on the backend) so scoped HTTPS PATs (`FLAIR_TOKEN`) can be added in the future without breaking SSH or web REST authentication.
 
-For complete platform-specific `ssh-agent` instructions (Command Prompt `.cmd`, PowerShell `.ps1`, Bash `.sh`) and service troubleshooting, see the [SSH Setup Guide](docs/ssh-setup.md).
+For complete platform-specific `ssh-agent` instructions (Command Prompt `.cmd`, PowerShell `.ps1`, Bash `.sh`) and service troubleshooting, see the [SSH Setup Guide](docs/ssh-setup.md). For the full end-to-end architecture, sequence diagrams, `flair-ssh-auth-v1` protocol, session renewal state machine, and future PAT seam, see [SSH Authentication Architecture & Workflow](docs/ssh-authentication.md) and [ADR 0007](docs/adr/0007-ssh-challenge-response-cli-auth.md).
 
 ## Configuration
 
@@ -1441,12 +1443,23 @@ When you switch to a different branch using `flair checkout`, the CLI intelligen
 ```
 *(Note: To save space, the CLI is designed to only keep the artifacts of the 4 most recently used branches in this `.cache` directory).*
 
-### 3. Global Repository State
+### 3. Global Repository State & User-Level Auth Files
 
+Repository-level metadata:
 ```bash
 .flair/
 	repo.json                # Local repository metadata (contains remote link if configured)
 	branches.json            # Local branch list for the repo (UUID v4 branch hashes)
+```
+
+User-level CLI configuration, session state, and unified SSH Auth Key:
+```bash
+~/.flair/
+	config.yaml              # API/auth URLs, fallback timeouts (30m browser / 15m CLI SSH), optional ssh_key_path
+	session.json             # Active Auth Session (token, principal, wallet_address, expires_at, auth_method, ssh_fingerprint, key_path; 0600 perms)
+~/.ssh/
+	id_ed25519_flair         # Unified Ed25519 SSH Auth Key (CLI challenge-response auth + commit signing)
+	id_ed25519_flair.pub     # Public key registered on FlairHub (/api/user/keys)
 ```
 
 ### Repo Settings
@@ -1502,9 +1515,10 @@ flair zkp create --model model.pt --input-dims "[1, 3, 224, 224]"
 flair commit -m "Initial model checkpoint"
 
 # 3. When ready to publish or share on FlairHub:
-# Authenticate and link an existing FlairHub remote repository
-flair auth login
-flair auth ssh setup
+# One-time onboarding: browser login + register SSH Auth Key (subsequent `flair auth login`
+# auto-detects ~/.ssh/id_ed25519_flair and auto-renews 15-min Session Tokens silently)
+flair auth login --browser
+flair auth ssh setup --label "my-workstation"
 flair auth ssh env
 flair remote add origin <remote_repo_hash>
 
