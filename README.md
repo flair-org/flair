@@ -48,9 +48,13 @@ pip install -e .
 
 - [Installation](#installation)
 - [Authentication](#authentication)
-   - [Authentication Pathways (`flair auth login`)](#authentication-pathways-flair-auth-login)
-   - [Session Status & Strict Logout Semantics](#session-status--strict-logout-semantics)
+   - [Authentication Pathways Overview](#authentication-pathways-overview)
+   - [Local Credential Authentication (`--username` / `--password`)](#local-credential-authentication---username----password)
+   - [Browser Authentication Callback Flow (`flair auth login`)](#browser-authentication-callback-flow-flair-auth-login)
+   - [Session Status, Auto-Refresh, & Strict Logout Semantics](#session-status-auto-refresh--strict-logout-semantics)
    - [SSH Setup (Optional Long-Term SSH Auth & Ed25519 Commit Signing)](#ssh-setup-optional-long-term-ssh-auth--ed25519-commit-signing)
+   - [Commit Attestation (`SSH` vs `SESSION`)](#commit-attestation-ssh-vs-session)
+   - [Pluggable Credential Storage & Future PATs](#pluggable-credential-storage--future-pats)
 - [Configuration](#configuration)
 - [Repository Commands](#repository-commands)
    - [Create sample model files](#create-sample-model-files)
@@ -93,7 +97,9 @@ pip install -e .
 
 ## Authentication
 
-Flair CLI supports three independent, complete authentication pathways — **Browser sign-in** (OAuth, Solana Wallet, or Local Credential via `flair_frontend`), **Direct Local Credential sign-in** (`--username` / `--password` with rotating Refresh Tokens), and **SSH Key Challenge-Response** (`--ssh`). Every pathway supports the full CLI workflow including `flair push` (commits use Ed25519 SSH signing when a registered local SSH key is present, and session-authenticated attestation otherwise; see [ADR 0008](docs/adr/0008-local-credential-cli-auth-and-login-refactor.md) and [ADR 0009](docs/adr/0009-optional-ssh-commit-attestation.md)).
+Flair CLI provides complete, independent authentication pathways covering all four FlairHub identity mechanisms — **OAuth**, **Solana Wallet**, **Local Credential** (username/email + password), and **SSH Auth Key** — plus a reserved seam for future HTTPS Personal Access Tokens (PATs). Every pathway supports the full CLI workflow end-to-end (including `flair init`, `clone`, `basemodel`, `branch`, `pull`, `push`, and `seqpush`).
+
+For the full architecture decisions, see [ADR 0005](docs/adr/0005-authoritative-session-expiry-and-status-verification.md), [ADR 0007](docs/adr/0007-ssh-challenge-response-cli-auth.md), [ADR 0008](docs/adr/0008-local-credential-cli-auth-and-login-refactor.md), and [ADR 0009](docs/adr/0009-optional-ssh-commit-attestation.md).
 
 ```bash
 flair auth login
@@ -101,51 +107,81 @@ flair auth status
 flair auth logout
 ```
 
-### Authentication Pathways (`flair auth login`)
+### Authentication Pathways Overview
 
-- **Browser Sign-In (default)**: `flair auth login` always opens the FlairHub frontend `/signin` page, where you can choose OAuth, Solana Wallet, or Local Credential. It issues a short-lived Session Token (`auth_method: "browser"`).
-- **Local Credential (terminal)**: `flair auth login --username <user_or_email>` (or `--local`) authenticates directly against `POST /auth/signin/password` without opening a browser. It mints a 15-minute access Session Token plus a single-use rotating **Refresh Token** (`auth_method: "password"`) that auto-refreshes transparently under an inter-process lock.
-- **SSH Key Challenge-Response**: `flair auth login --ssh` authenticates using a registered local Ed25519 **SSH Auth Key** (`--key-path` → `FLAIR_SSH_KEY_PATH` → `config.ssh_key_path` → `~/.ssh/id_ed25519_flair`), minting auto-renewing 15-minute Session Tokens (`auth_method: "ssh"`).
+| Pathway | CLI Invocation | Underlying Mechanism | `auth_method` | Access Token TTL | Renewal / Refresh |
+|---|---|---|---|---|---|
+| **Browser Sign-In (default)** | `flair auth login` (or `--browser`) | Opens `flair_frontend` `/signin` where you choose **OAuth**, **Solana Wallet**, or **Local Credential** | `"browser"` | 30 min (OAuth/Wallet) or 15 min (Local) | Manual re-login on expiry (no URL refresh token) |
+| **Local Credential (terminal)** | `flair auth login --username <id>` / `--local` | Direct `POST /auth/signin/password` with username or email + password | `"password"` | 15 min (`900s`) | Silent rotating **Refresh Token** (`POST /auth/refresh`, 7d rolling / 30d absolute) |
+| **SSH Key Challenge-Response** | `flair auth login --ssh` | Ed25519 `flair-ssh-auth-v1` challenge-response (`POST /auth/ssh/challenge` → `verify`) | `"ssh"` | 15 min (`900s`) | Silent automatic SSH challenge-response renewal |
+| **Future HTTPS PAT** *(reserved)* | `FLAIR_TOKEN=flair_pat_...` | Scoped bearer token via `AuthProvider` seam | `"pat"` | Scoped token | Non-rotating env token |
+
+Pathway selectors (`--browser` / `--no-browser` / `--auth-url`, `--ssh` / `--key-path`, and `--local` / `--username` / `--password` / `--password-stdin`) are strictly **mutually exclusive** — plain `flair auth login` always opens browser sign-in and is never silently overridden by a local SSH key.
 
 ```bash
-flair auth login                                       # Default: browser sign-in (OAuth, Wallet, or Local)
+# 1. Default: Browser sign-in (choose OAuth, Solana Wallet, or Local Credential in FlairHub UI)
+flair auth login
 flair auth login --no-browser                          # Print browser login URL instead of opening it
-flair auth login --username alice_ml                   # Local Credential (masked interactive password prompt)
-flair auth login -u alice@example.com -p "<password>"  # Direct Local Credential login
-echo "<password>" | flair auth login -u alice_ml --password-stdin  # Safe non-interactive stdin login
-flair auth login --local                               # Prompt interactively for both username/email and password
-flair auth login --ssh                                 # SSH challenge-response authentication
-flair auth login --ssh --key-path ~/.ssh/id_ed25519_flair
-flair auth login --force                               # Force re-authentication even if already logged in
 flair auth login --auth-url https://auth.example.com/signin
+
+# 2. Direct Local Credential login (terminal, no browser required)
+flair auth login --username alice_ml                   # Prompts securely (masked) for password
+flair auth login -u alice@example.com -p "<password>"  # Direct username/email + password
+echo "<password>" | flair auth login -u alice_ml --password-stdin  # Safe non-interactive CI/script login
+flair auth login --local                               # Prompts interactively for both username/email and password
+
+# 3. Explicit SSH Key Challenge-Response login
+flair auth login --ssh
+flair auth login --ssh --key-path ~/.ssh/id_ed25519_flair
+
+# Force re-authentication over an existing valid session (works with any pathway)
+flair auth login --force
 ```
 
-The shared authentication URL can also be configured with the `FLAIR_AUTH_URL` environment variable or with `flair config set --auth-url <url>`. It should point to the frontend `/signin` route.
+The shared authentication URL can also be configured with the `FLAIR_AUTH_URL` environment variable or `flair config set --auth-url <url>`.
 
-### Session Status & Strict Logout Semantics
+### Local Credential Authentication (`--username` / `--password`)
 
-- `flair auth status` displays your identity (`username` + canonical `Principal`), active auth method (`password (auto-refresh)`, `ssh (auto-renew)`, or `browser`), and authoritative token expiration derived from the JWT `exp` claim. It verifies live against `GET /auth/identities` with graceful offline fallback (or pass `--offline` for a local-only check).
-- **`flair auth logout` revokes only this machine's session and deletes `~/.flair/session.json`.** For `password` sessions, it calls `POST /auth/logout` (best-effort) to invalidate this device's Refresh Token family before clearing local state; cross-device session revocation (`POST /auth/logout-all`) and account credential management live strictly in FlairHub web account settings.
-- Subsequent commands (`flair auth status`, `flair push`, etc.) will **never** silently auto-authenticate after `flair auth logout` or after a browser session expires.
-- If a Refresh Token family is revoked or flagged for token reuse (`REFRESH_TOKEN_REUSED`), or a registered SSH Auth Key is revoked, the CLI clears `session.json` immediately and surfaces the exact error code.
+Local Credential CLI login authenticates directly against `flairhub-backend` (`POST /auth/signin/password`) using either your username or verified email address (`identifier`) and password:
 
-### Authentication callback flow (browser login)
+- **Rotating Refresh Tokens & Concurrency Safety**: Upon sign-in, FlairHub returns a 15-minute HS256 **Session Token** (`local:<uuid>` principal) and a single-use rotating **Refresh Token** (7-day rolling TTL, 30-day absolute family cap). Whenever the access token expires locally or receives a mid-flight HTTP `401`, `PasswordAuthProvider` silently rotates the Refresh Token via `POST /auth/refresh` under a cross-platform inter-process lock (`~/.flair/.session.refresh.lock`) with post-lock re-read — preventing parallel CLI invocations from re-sending an already-rotated token and triggering reuse revocation.
+- **CLI Scope Boundary**: The CLI handles **login**, **status**, **silent token refresh**, and **single-device logout** only. Account registration, email verification, username/password changes, password recovery, credential linking, and cross-device revocation (`POST /auth/logout-all`) live exclusively in `flair_frontend` and `flairhub-backend`.
+- **Structured Error Codes & Exit Codes**: Auth failures exit with code `2` (option validation conflicts exit with code `1`), never print passwords or refresh tokens, and display the exact backend error code:
+  - `INVALID_CREDENTIALS` (`401`): Incorrect username/email or password.
+  - `EMAIL_NOT_VERIFIED` (`403`): Account email must be verified via the FlairHub verification link before signing in.
+  - `ACCOUNT_LOCKED` (`423`): Temporary lockout after repeated failed attempts, showing the remaining wait duration (`Retry-After`).
+  - `RATE_LIMITED` (`429`): Request rate limit reached; wait before retrying.
+  - `REFRESH_TOKEN_REUSED` (`401`): Reuse of a previously rotated Refresh Token detected; FlairHub revoked the session family and the CLI clears local `session.json`.
+  - `CONFLICTING_AUTH_OPTIONS` / `CONFLICTING_PASSWORD_INPUT` (exit `1`): Mutually exclusive login flags combined.
 
-1. The CLI starts a temporary local callback server and opens the shared `/signin` page with a `cli_redirect` query parameter.
-2. The frontend completes OAuth, Solana Wallet, or Local Credential sign-in and redirects back to the CLI callback URL with `sessionToken` and `principal` (plus optional `username`, never passing a `refreshToken` in URL query parameters).
-3. The CLI stores the returned Session Token and principal in `~/.flair/session.json` (`auth_method: "browser"`).
+### Browser Authentication Callback Flow (`flair auth login`)
+
+1. The CLI starts a temporary localhost callback server and opens the shared `/signin` page with a `cli_redirect` query parameter.
+2. The user completes **OAuth**, **Solana Wallet**, or **Local Credential** sign-in in `flair_frontend`, which redirects back to the localhost callback with `sessionToken` and `principal` (plus optional `username`).
+3. The CLI derives authoritative expiration directly from the token's embedded `exp` claim and saves the session as `auth_method: "browser"`. For security, browser callbacks never transport a long-lived `refreshToken` in URL query parameters (use `flair auth login --username ...` or `flair auth login --ssh` for long-lived auto-renewing CLI sessions).
+
+### Session Status, Auto-Refresh, & Strict Logout Semantics
+
+- **`flair auth status`** displays your identity (`username` + canonical `Principal`, plus `email` or SSH fingerprint when applicable), active auth method (`password (auto-refresh)`, `ssh (auto-renew)`, or `browser`), and authoritative token expiration.
+  - **Online**: Silently refreshes/renews expired `password` or `ssh` access tokens and verifies live against `GET /auth/identities` (clearing stale sessions and exiting `2` on `401` or `REFRESH_TOKEN_REUSED`).
+  - **Offline (`--offline` or backend unreachable)**: Preserves valid `ssh` and `password` sessions (as long as `refresh_expires_at` has not passed) with an offline auto-refresh notice and exits `0`.
+- **`flair auth logout`** revokes **only this machine's session** and deletes `~/.flair/session.json`:
+  - For `password` sessions, it calls `POST /auth/logout` with this device's `refreshToken` (best-effort 5s timeout, still clearing local state with a warning if offline). Cross-device revocation (`POST /auth/logout-all`) is intentionally restricted to FlairHub web account settings.
+  - Subsequent commands (`flair auth status`, `flair push`, etc.) **never** silently auto-authenticate after `flair auth logout` or after a browser session expires.
 
 ### SSH Setup (Optional Long-Term SSH Auth & Ed25519 Commit Signing)
 
-Flair uses **one unified Ed25519 SSH Auth Key per machine** (`~/.ssh/id_ed25519_flair`) for both long-term CLI authentication and verifiable commit signing.
+Flair uses **one unified Ed25519 SSH Auth Key per machine** (`~/.ssh/id_ed25519_flair`) for optional long-term SSH CLI authentication and cryptographic Ed25519 commit signing. SSH setup is **optional** — you can push commits via any authentication pathway without configuring SSH keys, or run `flair auth ssh setup` to enable Ed25519 commit signing (and/or `--ssh` login).
+
+> **Note**: When you are already logged in via Local Credential (`auth_method == "password"`), `flair auth ssh setup` registers your SSH key for commit signing while **preserving** your active `password` session. Run `flair auth login --ssh` explicitly if you also want to switch CLI authentication to SSH.
 
 #### Interactive Workstation (one-time setup)
 
 ```bash
-# 1. Initial onboarding via browser (Google or Solana wallet)
-flair auth login --browser
+# 1. Initial onboarding via browser (OAuth, Solana Wallet, or Local Credential)
+flair auth login
 
-# 2. Generate, register (tagged with hostname), and enable SSH auto-renewal
+# 2. Generate and register an SSH Auth Key (tagged with hostname)
 flair auth ssh setup --label "my-laptop"
 
 # 3. Start ssh-agent and load key into memory (auto-detects CMD, PowerShell, Bash)
@@ -177,7 +213,7 @@ flair auth ssh revoke <key-id-or-fp>        # Independently revoke a lost laptop
 
 #### Domain-Separated Signing Contract (`flair-ssh-auth-v1`)
 
-Because one Ed25519 key per machine handles both CLI auth and commit signing, all **SSH Auth Challenges** strictly sign a newline-delimited payload prefixed with `flair-ssh-auth-v1` (distinct from canonical JSON commit payloads):
+Because one Ed25519 key per machine handles both SSH CLI auth and commit signing, all **SSH Auth Challenges** strictly sign a newline-delimited payload prefixed with `flair-ssh-auth-v1` (distinct from canonical JSON commit payloads):
 
 ```text
 flair-ssh-auth-v1
@@ -191,11 +227,19 @@ audience:flairhub-cli
 
 Both `flairhub-backend` and `flair_cli` enforce this exact prefix so an authentication signature can never be replayed as a commit signature or vice versa.
 
-#### Future HTTPS Personal Access Token (PAT) Compatibility
+### Commit Attestation (`SSH` vs `SESSION`)
 
-Flair CLI and `flairhub-backend` structure credential dispatch around a pluggable authentication seam (`auth_method` / `AuthProvider` in the CLI and `resolveAuthStrategy` with reserved `flair_pat_` prefix on the backend) so scoped HTTPS PATs (`FLAIR_TOKEN`) can be added in the future without breaking SSH or web REST authentication.
+Every `flair push` and `flair seqpush` commit records explicit **Commit Attestation** provenance on FlairHub (kept completely separate from ZKML proof verification in `Commit.verified`; see [ADR 0009](docs/adr/0009-optional-ssh-commit-attestation.md)):
 
-For complete platform-specific `ssh-agent` instructions (Command Prompt `.cmd`, PowerShell `.ps1`, Bash `.sh`) and service troubleshooting, see the [SSH Setup Guide](docs/ssh-setup.md). For the full end-to-end architecture, sequence diagrams, `flair-ssh-auth-v1` protocol, session renewal state machine, and future PAT seam, see [SSH Authentication Architecture & Workflow](docs/ssh-authentication.md) and [ADR 0007](docs/adr/0007-ssh-challenge-response-cli-auth.md).
+- **`SSH` attestation**: When a locally available **SSH Auth Key** matches a key registered on your account (`GET /api/user/keys`), the CLI signs every canonical commit envelope with Ed25519 and submits `commitSignature` + `sshKeyFingerprint`. The backend strictly verifies the signature (`403` on mismatch).
+- **`SESSION` attestation**: When no registered local SSH key is configured, `flair push` / `flair seqpush` omits `commitSignature` and `sshKeyFingerprint` and finalizes via your verified Bearer **Session Token** + upload receipt JWTs — enabling complete end-to-end workflows for Local Credential, OAuth, and Wallet users with zero SSH setup.
+
+### Pluggable Credential Storage & Future PATs
+
+- **`SessionStore` Seam**: Session persistence sits behind a `SessionStore` protocol in `flair_cli/core/session.py` (`FileSessionStore` default with `0o600` atomic writes), enabling future OS credential-manager backends (Windows Credential Manager, macOS Keychain, Linux Secret Service) without modifying CLI commands or auth providers.
+- **Future HTTPS Personal Access Tokens (PATs)**: Both Flair CLI (`AuthProvider` + `FLAIR_TOKEN=flair_pat_...`) and `flairhub-backend` (`resolveAuthStrategy` with reserved `flair_pat_` prefix) reserve a clean extension seam for scoped HTTPS PATs without breaking existing auth pathways.
+
+For complete platform-specific `ssh-agent` instructions (Command Prompt `.cmd`, PowerShell `.ps1`, Bash `.sh`) and service troubleshooting, see the [SSH Setup Guide](docs/ssh-setup.md). For full architecture details, see [SSH Authentication Architecture & Workflow](docs/ssh-authentication.md), [ADR 0007](docs/adr/0007-ssh-challenge-response-cli-auth.md), [ADR 0008](docs/adr/0008-local-credential-cli-auth-and-login-refactor.md), and [ADR 0009](docs/adr/0009-optional-ssh-commit-attestation.md).
 
 ## Configuration
 
@@ -788,7 +832,7 @@ The `flair push` command synchronizes local commits with the remote FlairHub rep
                ▼
   Phase 4: Batch Finalization & Commit Hash Reconciliation
            (POST /api/repo/hash/{repoHash}/push/finalize)
-           - Sends signed commit envelopes + optional baseModelReceiptToken
+           - Sends commit envelopes (Ed25519-signed when SSH key configured, or session-attested) + optional baseModelReceiptToken
            - Backend binds Repository.baseModelHash + first commit(s) atomically
            - Marks .flair/basemodel.json PUSHED, cleans up .flair/.basemodel/, and reconciles SHA-256 DAG
 ```
@@ -808,7 +852,7 @@ flair push -u origin main
 1. **Manifest Negotiation (`POST /push/manifest`)**: Submits the local commit DAG, target branch, and lineage references (`parentBranchHash`). The backend evaluates existing remote commits, returns pre-authorized artifact upload tokens for missing commits, and maps already-known commits in `existingCommitHashMap`.
 2. **Terminal Handshake on Up-to-Date**: If the remote branch is already up-to-date (`upToDate: True` or no missing commits), the CLI immediately reconciles local commits against `existingCommitHashMap` and exits cleanly without uploading or calling finalize.
 3. **Serial Artifact Upload**: Uploads only missing parameters and ZKP proofs using the pre-authorized single-use upload tokens (`zkmlToken`, `initiateToken`, `sessionId`).
-4. **Batch Envelope Finalization (`POST /push/finalize`)**: Submits signed batch commit envelopes in a single atomic request, updating the remote branch HEAD.
+4. **Batch Envelope Finalization (`POST /push/finalize`)**: Submits batch commit envelopes (Ed25519-signed when a registered local SSH key is available, or session-attested otherwise) in a single atomic request, updating the remote branch HEAD.
 5. **Two-Phase Journaled Reconciliation**: Atomically renames local commit directories and updates reference metadata from temporary local UUIDs to authoritative SHA-256 digests using a crash-resilient write-ahead journal (`.flair/pending_reconciliation.json`).
 
 **Automatic Fallback:**
