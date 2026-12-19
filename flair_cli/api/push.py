@@ -63,3 +63,33 @@ def push_finalize(repo_hash: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         r.raise_for_status()
         res_data = r.json()
         return res_data.get("data", res_data)
+
+
+def push_upload_presign(repo_hash: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Request a session-scoped presigned Upload Grant (or deduplicated receipt) for direct S3/R2 upload."""
+    _c_auth = _resolve_push_client()
+    with _c_auth() as client:
+        r = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/push/uploads/presign", json=payload)
+        r.raise_for_status()
+        res_data = r.json()
+        return res_data.get("data", res_data)
+
+
+def push_upload_parts(repo_hash: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Mint or refresh presigned UploadPart URLs for an active multipart Staged Upload."""
+    _c_auth = _resolve_push_client()
+    with _c_auth() as client:
+        r = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/push/uploads/parts", json=payload)
+        r.raise_for_status()
+        res_data = r.json()
+        return res_data.get("data", res_data)
+
+
+def push_upload_complete(repo_hash: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Complete and verify a direct-to-storage Staged Upload and receive a signed Upload Receipt."""
+    _c_auth = _resolve_push_client()
+    with _c_auth() as client:
+        r = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/push/uploads/complete", json=payload)
+        r.raise_for_status()
+        res_data = r.json()
+        return res_data.get("data", res_data)

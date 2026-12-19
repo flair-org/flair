@@ -22,6 +22,22 @@ _Avoid_: Pretrained model, seed weights, root model
 A Base Model file copied into `.flair/.basemodel/` and tracked in `.flair/basemodel.json` (`status: "STAGED"`) offline via `flair basemodel add` or `flair init` prior to the repository's first push. Mutable while unpushed; immutable once finalized on FlairHub.
 _Avoid_: Pending base model, cached base model, local base weights
 
+**Storage Object**:
+An immutable binary artifact (such as a Base Model, commit parameter weights, or ZKML proof file) stored in FlairHub's object storage and referenced by repositories and commits.
+_Avoid_: IPFS object, raw blob, S3 file
+
+**Upload Grant**:
+A short-lived, session-scoped authorization allowing a client to transfer a binary artifact directly to a staged location in object storage.
+_Avoid_: Presigned token, storage ticket, S3 link
+
+**Staged Upload**:
+An unfinalized binary artifact residing in an isolated staging area of object storage pending integrity verification and promotion to an immutable **Storage Object**.
+_Avoid_: Temp file, pending upload, draft blob
+
+**Upload Receipt**:
+A server-signed proof confirming that a **Staged Upload** has been verified and bound to a **Storage Object**, required to finalize a **Push Session** or commit.
+_Avoid_: Upload ack, S3 confirmation, storage token
+
 **Checkpoint Commit**:
 A commit storing a complete snapshot of all model parameters, serving as a boundary for reconstruction.
 _Avoid_: Full commit, snapshot commit, baseline

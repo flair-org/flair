@@ -21,6 +21,7 @@ import sys
 from datetime import datetime, timezone
 
 from ..api import client as api_client
+from ..api.direct_upload import upload_artifact_direct
 from ..api.utils import _base_url, _client_with_auth
 from ..core import session
 from .utils.local_commits import _get_all_local_commits, _get_flair_dir, _get_head_info
@@ -502,11 +503,14 @@ def push(
         push_session_id = negotiation_data.get("pushSessionId")
         branch_hash = negotiation_data.get("branchHash") or local_branch_hash
         up_to_date = negotiation_data.get("upToDate", False)
+        upload_mode = negotiation_data.get("uploadMode") or "proxy"
+        direct_upload_cfg = negotiation_data.get("directUpload") if isinstance(negotiation_data.get("directUpload"), dict) else {}
+        use_direct_s3 = upload_mode == "direct_s3"
         existing_commit_hash_map: dict[str, str] = negotiation_data.get("existingCommitHashMap") or {}
         missing_commits_desc = negotiation_data.get("missingCommits") or []
         bm_negotiation = negotiation_data.get("baseModel") if isinstance(negotiation_data.get("baseModel"), dict) else None
 
-        console.print(f"[green]✓ Manifest negotiated (Session: {push_session_id[:16]}...)[/green]")
+        console.print(f"[green]✓ Manifest negotiated (Session: {push_session_id[:16]}..., mode: {upload_mode})[/green]")
 
         # -------------------------------------------------------------
         # Phase 2: Terminal Handshake on Up-to-Date (Q18)
@@ -554,13 +558,28 @@ def push(
                     console.print("[red]✗ Backend did not provide a baseModel uploadToken.[/red]")
                     raise typer.Exit(code=1)
                 console.print(f"[dim]Uploading staged base model: {bm_meta['fileName']} ({bm_meta['size'] / 1024:.2f} KB)...[/dim]")
-                bm_upload_resp = api_client.push_basemodel_upload(
-                    repo_hash=repo_hash,
-                    file_path=bm_staged_path,
-                    push_session_id=push_session_id,
-                    upload_token=bm_upload_token,
-                    sha256=bm_meta["sha256"],
-                )
+                if use_direct_s3:
+                    bm_upload_resp = upload_artifact_direct(
+                        repo_hash=repo_hash,
+                        file_path=bm_staged_path,
+                        artifact_type="base_model",
+                        push_session_id=push_session_id,
+                        direct_config=direct_upload_cfg,
+                        presign_fn=api_client.push_upload_presign,
+                        parts_fn=api_client.push_upload_parts,
+                        complete_fn=api_client.push_upload_complete,
+                        file_extension=bm_meta.get("fileExtension"),
+                        base_model_upload_token=bm_upload_token,
+                        expected_sha256=bm_meta["sha256"],
+                    )
+                else:
+                    bm_upload_resp = api_client.push_basemodel_upload(
+                        repo_hash=repo_hash,
+                        file_path=bm_staged_path,
+                        push_session_id=push_session_id,
+                        upload_token=bm_upload_token,
+                        sha256=bm_meta["sha256"],
+                    )
                 base_model_receipt_token = bm_upload_resp.get("baseModelReceiptToken")
                 base_model_cid = bm_upload_resp.get("cid")
                 base_model_url = bm_upload_resp.get("url")
@@ -600,6 +619,10 @@ def push(
 
             # 1. ZKP Proof Upload (if needed and not already supplied by retry receipt)
             zkml_receipt_token = missing_item.get("zkmlReceiptToken")
+            params_receipt_token = missing_item.get("paramsReceiptToken")
+            params_ipfs_id = missing_item.get("paramsIpfsId")
+            zkml_token = missing_item.get("zkmlToken", "")
+
             if missing_item.get("needsZkp") and not zkml_receipt_token:
                 zkp_info = c_data.get("zkp") or {}
                 proof_file = c_dir / zkp_info.get("proof_file", "proof.zlib")
@@ -610,43 +633,63 @@ def push(
                     console.print(f"[red]✗ Commit {idx}: ZKP files missing for non-checkpoint commit.[/red]")
                     raise typer.Exit(code=1)
 
-                with _client_with_auth() as client:
-                    data = {
-                        "sessionId": session_id,
-                        "initiateToken": initiate_token,
-                        "zkmlToken": missing_item.get("zkmlToken", "")
-                    }
-                    with open(proof_file, "rb") as f_p, open(settings_file, "rb") as f_s, open(vk_file, "rb") as f_v:
-                        files = {
-                            "proof": ("proof.zlib", f_p.read(), "application/octet-stream"),
-                            "settings": ("settings.zlib", f_s.read(), "application/octet-stream"),
-                            "verification_key": ("verification_key.zlib", f_v.read(), "application/octet-stream")
-                        }
-                        r_zkp = client.post(
-                            f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload",
-                            files=files,
-                            data=data
+                if use_direct_s3:
+                    for zk_type, zk_path in (
+                        ("zkml_proof", proof_file),
+                        ("zkml_settings", settings_file),
+                        ("zkml_vk", vk_file),
+                    ):
+                        zk_resp = upload_artifact_direct(
+                            repo_hash=repo_hash,
+                            file_path=zk_path,
+                            artifact_type=zk_type,
+                            push_session_id=push_session_id,
+                            direct_config=direct_upload_cfg,
+                            presign_fn=api_client.push_upload_presign,
+                            parts_fn=api_client.push_upload_parts,
+                            complete_fn=api_client.push_upload_complete,
+                            file_extension=zk_path.suffix.lower() or ".zlib",
+                            commit_session_id=session_id,
+                            initiate_token=initiate_token,
+                            zkml_token=zkml_token,
                         )
-                        r_zkp.raise_for_status()
-                        zkml_receipt_token = r_zkp.json().get("zkmlReceiptToken")
-            elif commit_type == "CHECKPOINT" and not zkml_receipt_token:
-                # Checkpoint proof upload
+                        if zk_resp.get("zkmlReceiptToken"):
+                            zkml_receipt_token = zk_resp["zkmlReceiptToken"]
+                else:
+                    with _client_with_auth() as client:
+                        data = {
+                            "sessionId": session_id,
+                            "initiateToken": initiate_token,
+                            "zkmlToken": zkml_token,
+                        }
+                        with open(proof_file, "rb") as f_p, open(settings_file, "rb") as f_s, open(vk_file, "rb") as f_v:
+                            files = {
+                                "proof": ("proof.zlib", f_p.read(), "application/octet-stream"),
+                                "settings": ("settings.zlib", f_s.read(), "application/octet-stream"),
+                                "verification_key": ("verification_key.zlib", f_v.read(), "application/octet-stream"),
+                            }
+                            r_zkp = client.post(
+                                f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload",
+                                files=files,
+                                data=data,
+                            )
+                            r_zkp.raise_for_status()
+                            zkml_receipt_token = r_zkp.json().get("zkmlReceiptToken")
+            elif commit_type == "CHECKPOINT" and not zkml_receipt_token and not use_direct_s3:
+                # Legacy proxy checkpoint proof bypass call (direct_s3 auto-bypasses inside params upload)
                 with _client_with_auth() as client:
                     r_zkp = client.post(
                         f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload",
-                        data={"sessionId": session_id, "initiateToken": initiate_token, "zkmlToken": missing_item.get("zkmlToken", "")}
+                        data={"sessionId": session_id, "initiateToken": initiate_token, "zkmlToken": zkml_token},
                     )
                     r_zkp.raise_for_status()
                     zkml_receipt_token = r_zkp.json().get("zkmlReceiptToken")
 
-            if not zkml_receipt_token:
+            if not zkml_receipt_token and not (use_direct_s3 and commit_type == "CHECKPOINT"):
                 console.print(f"[red]✗ Commit {idx}: Failed to obtain ZKML receipt token[/red]")
                 raise typer.Exit(code=1)
 
             # 2. Parameters Upload (if needed and not already supplied by retry receipt)
-            params_receipt_token = missing_item.get("paramsReceiptToken")
-            params_ipfs_id = missing_item.get("paramsIpfsId")
-
             params_info = c_data.get("params") or {}
             params_file = c_dir / params_info.get("file", "params.pt")
             if not params_file.exists():
@@ -655,24 +698,50 @@ def push(
 
             param_hash = _compute_param_hash(params_file)
             if missing_item.get("needsParams") and not params_receipt_token:
-                with _client_with_auth() as client:
-                    with open(params_file, "rb") as pf:
-                        files = {"params": (params_file.name, pf.read(), "application/octet-stream")}
-                    data = {
-                        "sessionId": session_id,
-                        "initiateToken": initiate_token,
-                        "zkmlReceiptToken": zkml_receipt_token,
-                        "paramHash": param_hash
-                    }
-                    r_params = client.post(
-                        f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/params-upload",
-                        files=files,
-                        data=data
+                if use_direct_s3:
+                    p_data = upload_artifact_direct(
+                        repo_hash=repo_hash,
+                        file_path=params_file,
+                        artifact_type="params",
+                        push_session_id=push_session_id,
+                        direct_config=direct_upload_cfg,
+                        presign_fn=api_client.push_upload_presign,
+                        parts_fn=api_client.push_upload_parts,
+                        complete_fn=api_client.push_upload_complete,
+                        file_extension=params_file.suffix.lower() or ".bin",
+                        commit_session_id=session_id,
+                        initiate_token=initiate_token,
+                        zkml_token=zkml_token if (commit_type == "CHECKPOINT" and not zkml_receipt_token) else None,
+                        zkml_receipt_token=zkml_receipt_token,
+                        expected_sha256=param_hash,
                     )
-                    r_params.raise_for_status()
-                    p_data = r_params.json()
                     params_receipt_token = p_data.get("paramsReceiptToken")
                     params_ipfs_id = p_data.get("paramsIpfsId")
+                    if p_data.get("zkmlReceiptToken") and not zkml_receipt_token:
+                        zkml_receipt_token = p_data["zkmlReceiptToken"]
+                else:
+                    with _client_with_auth() as client:
+                        with open(params_file, "rb") as pf:
+                            files = {"params": (params_file.name, pf.read(), "application/octet-stream")}
+                        data = {
+                            "sessionId": session_id,
+                            "initiateToken": initiate_token,
+                            "zkmlReceiptToken": zkml_receipt_token,
+                            "paramHash": param_hash,
+                        }
+                        r_params = client.post(
+                            f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/params-upload",
+                            files=files,
+                            data=data,
+                        )
+                        r_params.raise_for_status()
+                        p_data = r_params.json()
+                        params_receipt_token = p_data.get("paramsReceiptToken")
+                        params_ipfs_id = p_data.get("paramsIpfsId")
+
+            if not zkml_receipt_token:
+                console.print(f"[red]✗ Commit {idx}: Failed to obtain ZKML receipt token[/red]")
+                raise typer.Exit(code=1)
 
             if not params_receipt_token:
                 console.print(f"[red]✗ Commit {idx}: Failed to obtain parameters receipt token[/red]")
