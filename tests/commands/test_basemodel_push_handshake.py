@@ -29,7 +29,6 @@ def _stage_commit(cwd: Path, dummy_pytorch_model, cli_runner, filename: str = "m
     dummy_pytorch_model(model_path)
     assert cli_runner.invoke(app, ["add"]).exit_code == 0
     assert cli_runner.invoke(app, ["params", "create", "--model", filename, "--classes", "cat,dog"]).exit_code == 0
-    assert cli_runner.invoke(app, ["zkp", "create", "--model", filename]).exit_code == 0
     res = cli_runner.invoke(app, ["commit", "-m", msg])
     assert res.exit_code == 0, f"commit failed: {res.output}"
     return res

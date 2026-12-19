@@ -73,7 +73,7 @@ pip install -e .
    - [Create a new local commit](#create-a-new-local-commit)
    - [Create model params](#create-model-params)
    - [Metrics Command](#metrics-command)
-   - [Zero-Knowledge Proofs (ZKP)](#zero-knowledge-proofs-zkp)
+   - [Zero-Knowledge Proofs (Optional: `flair-zkp`)](#zero-knowledge-proofs-optional-flair-zkp)
    - [Finalize commit with message](#finalize-commit-with-message)
 - [Push Commits](#push-commits)
 - [Pull Commits](#pull-commits)
@@ -464,10 +464,10 @@ flair basemodel download --target-dir ./models
 
 ## Commit Workflow
 
-All commit operations (`add`, `params create`, `metrics set`, `zkp create`, `commit -m`) execute completely offline. 
+All commit operations (`add`, `params create`, `metrics set`, `commit -m`) execute completely offline. 
 
 ### Create a new local commit
-Creates a new commit directory in `.flair/.local_commits/` with a temporary client-generated UUID v4. This must be done before creating params or ZKP.
+Creates a new commit directory in `.flair/.local_commits/` with a temporary client-generated UUID v4. This must be done before creating params.
 
 > **Identity Reconciliation Note:** While offline, local commits use temporary UUID v4 hashes (e.g. `a1b2c3d4-e5f6-...`). When pushed to FlairHub via `flair push`, the backend computes authoritative 64-character SHA-256 digests from canonical metadata, and the CLI automatically and atomically reconciles local commit folders using an ACID journal (`.flair/pending_reconciliation.json`).
 
@@ -503,12 +503,11 @@ flair add
 ## 
 ## Next steps:
 ##   1. Run 'flair params create' to add model parameters
-##   2. Run 'flair zkp create' to generate zero-knowledge proof
-##   3. Run 'flair commit -m "Your message"' to finalize commit
-##   4. Run 'flair push' to upload commit to repository
+##   2. Run 'flair commit -m "Your message"' to finalize commit
+##   3. Run 'flair push' to upload commit to repository
 ```
 
-**Note:** You cannot create a new commit until the current one is complete (has both params and ZKP).
+**Note:** You cannot create a new commit until the current one is complete (has params and a finalized message).
 
 ### Create model params
 Extracts model parameters and saves them to the current commit directory.
@@ -587,113 +586,13 @@ Behavior:
 - `reset` deletes staged metrics
 - `flair commit` copies staged metrics into commit metadata under `metrics` and then clears `.flair/metrics.json`
 
-## Zero-Knowledge Proofs (ZKP)
+## Zero-Knowledge Proofs (Optional: `flair-zkp`)
 
-Flair uses Zero-Knowledge Machine Learning (ZKML) to generate cryptographic proofs that a committed neural network executes correctly without revealing its model parameters. Each proof is bound to the model's computational graph, allowing collaborators to verify the integrity of the model architecture and inference while preserving parameter privacy.
+Zero-Knowledge Proof (ZKP) generation and EZKL evaluation-proof commands have been extracted out of `flair-cli` into the standalone, optional `flair-zkp` package (see [ADR 0010](docs/adr/0010-extract-zkp-to-standalone-package.md)).
 
-The Flair CLI uses the `ezkl` library to generate these Zero-Knowledge Proofs. By configuring the inputs and outputs as public and the model parameters as private, the ZKP provides cryptographic guarantees for the following:
+The core Flair commit lifecycle is **4 steps** (`add` → `params create` → `commit` → `push`) and does **not** require `ezkl` or any ZKP proof. Integrity and authorship in the default workflow are provided by SHA-256 `paramHash`, hash-chained history, and **Commit Attestation** (`SSH` or `SESSION`).
 
-- **Proof of Computational Integrity (Correct Execution):** It guarantees that the output was derived by correctly executing the exact computational graph of the model on a given input, without any shortcuts or tampering.
-- **Proof of Architecture:** The generated verification key and settings act as a strict cryptographic fingerprint of the model's architecture. It ensures that the model structure (layers, dimensions, operations) matches exactly what the author claims.
-- **Hidden Weights (Private Parameters):** The proof mathematically confirms that a valid set of parameters was used to run the model correctly, without ever revealing the actual weights to the verifier.
-
-### What it does NOT currently prove
-It is important to understand the boundaries of the current implementation. The ZKP does **not** prove:
-- Provenance of training
-- Correctness of SGD
-- Optimizer execution
-- Dataset authenticity
-- Training metrics
-- Federated aggregation correctness
-
-Those guarantees would require much more sophisticated and compute-intensive zkML circuits.
-
-### Create a ZKP for your model
-Generates a zero-knowledge proof for the model in the current commit directory.
-Automatically detects model framework, converts to ONNX if needed, and generates
-the proof using EZKL directly in the CLI. No external server required.
-
-**Prerequisites:** 
-- Must run `flair add` to create a commit
-- Must run `flair params create` to extract parameters (optional but recommended)
-
-Supports:
-- PyTorch models (.pt, .pth)
-- TensorFlow models (.h5, .keras)
-- ONNX models (.onnx)
-
-```bash
-flair zkp create                                    # Auto-detect model with default input dims [1, 3, 224, 224]
-## Generating Zero-Knowledge Proof using EZKL...
-## This may take several minutes depending on model complexity...
-## 
-## Step 1/10: Generating input data...
-## Step 2/10: Generating calibration data...
-## Step 3/10: Generating settings...
-## Step 4/10: Calibrating settings...
-## Step 5/10: Compiling circuit...
-## Step 6/10: Getting SRS (Structured Reference String)...
-## Step 7/10: Generating witness...
-## Step 8/10: Setting up proving and verification keys...
-## Step 9/10: Generating proof...
-## Step 10/10: Verifying proof...
-## ✓ All EZKL steps completed successfully!
-## ✓ ZKP created successfully!
-## Saved to: a1b2c3d4.../
-## Proof files: proof.zlib, verification_key.zlib, settings.zlib
-## 
-## Next steps:
-##   • Run 'flair commit -m "Your message"' to finalize this commit
-##   • Run 'flair push' to push this commit to the repository
-
-flair zkp create --input-dims "[1, 3, 256, 256]"   # Custom input dimensions
-flair zkp create --model custom.pt                  # Specify model file
-flair zkp create --backend pytorch                  # Specify backend (pytorch/tensorflow/numpy)
-flair zkp create --model model.h5 --input-dims "[1, 224, 224, 3]"  # TensorFlow model
-```
-
-**Note:** You cannot overwrite an existing ZKP. To create a new ZKP, run `flair add` to create a new commit first.
-
-### Verify a ZKP
-Verifies a previously generated proof using EZKL directly. If a `[commit_hash]` is not provided, it defaults to the **latest local commit**. If a hash is provided, it checks your local cache, and if missing, it automatically fetches the ZKP artifacts from the active remote branch.
-
-```bash
-# Verify the latest local commit
-flair zkp verify
-
-# Verify a specific commit (downloads from remote if needed)
-flair zkp verify e1f8c3a...
-
-## Decoding proof artifacts from zlib files...
-## Running EZKL verification...
-## ✓ Proof verified successfully!
-## Verification log saved to: .flair/.zkp/<commit_hash>/.verified
-```
-
-### Check ZKP status
-Display information about created proofs and verification status. Like `verify`, it accepts an optional `[commit_hash]`.
-
-```bash
-# Check status of a specific commit
-flair zkp status e1f8c3a...
-
-## ZKP Status for my-model
-## Location: .flair/.zkp/<commit_hash>
-##
-## Proof Information:
-##   Model: model.pt
-##   Framework: pytorch
-##   Input Dims: [1, 3, 224, 224]
-##   Created: 2026-01-22T10:30:45.123456
-##
-## Verification Status: ✓
-##   Verified: 2026-01-22T10:35:12.789012
-```
-
-**Note:** ZKP generation requires EZKL and Python 3.9-3.11. Install with:
-```bash
-pip install ezkl
-```
+If you need private-weight inference or evaluation attestation, install and run `flair-zkp` separately and attach proofs post-commit via `flairhub-backend`'s optional proof attachment flow. Note that EZKL proofs attest to quantized circuit inference/evaluation only — they do **not** prove training data provenance, training execution, metric honesty, contributor identity, or (currently) cryptographic binding to `paramHash`.
 
 ### Finalize commit with message
 Finalizes the commit by setting the message, computing architecture metadata, determining commit type (`CHECKPOINT` or `DELTA`), computing parameter deltas when valid, and cleaning up old storage.
@@ -701,7 +600,6 @@ Finalizes the commit by setting the message, computing architecture metadata, de
 **Prerequisites:**
 - Must run `flair add` to create a commit
 - Must run `flair params create` to extract parameters
-- Must run `flair zkp create` to generate zero-knowledge proof
 
 **Commit Types:**
 - **CHECKPOINT**: First commit in repository. Stores full parameters.
@@ -1627,24 +1525,19 @@ flair push
 The CLI enforces a strict sequential workflow to prevent incomplete commits:
 
 1. **Creating a new commit (`flair add`):**
-   - Blocked if the current commit is incomplete (missing params or ZKP)
+   - Blocked if the current commit is incomplete (missing params or finalized message)
    - Error: "Cannot create a new commit yet. Complete the current commit first."
 
 2. **Creating params (`flair params create`):**
    - Blocked if params already exist in the current commit
    - Error: "This commit already has parameters. Run 'flair add' to create a new commit."
 
-3. **Creating ZKP (`flair zkp create`):**
-   - Blocked if ZKP already exists in the current commit
-   - Error: "This commit already has a zero-knowledge proof. Run 'flair add' to create a new commit."
-
-4. **Pushing (`flair push`):**
-   - Requires both params and ZKP to be complete
+3. **Pushing (`flair push`):**
+   - Requires params and a finalized message (`flair commit -m`)
    - First commit of an empty repository mandatorily requires a staged (or existing remote) Base Model (`flair basemodel add <file>`)
    - Only repository Owners/Admins may upload a Base Model, and only on the first push of an empty repository
-   - Error: "Commit incomplete. Run 'flair params create' and/or 'flair zkp create'."
 
-5. **Architecture-aware delta safety (`flair commit`):**
+4. **Architecture-aware delta safety (`flair commit`):**
    - Delta computation runs only when `architectureHash` matches `previousArchitectureHash`
    - On mismatch, the CLI emits a warning and automatically finalizes as `CHECKPOINT`
    - Merge-style delta application across differing architectures is rejected
@@ -1673,13 +1566,11 @@ For complete documentation on the test harness architecture, mock backend, fixtu
 > [!WARNING]
 > The `seqpush` command is deprecated and maintained strictly for backward compatibility with legacy backend instances and diagnostic purposes. New deployments and modern workflows should use `flair push`.
 
-The `flair seqpush` (Sequential Push) command implements the legacy 5-step per-commit RPC upload loop. Instead of the atomic 4-phase manifest handshake used by `flair push`, `seqpush` iterates through unpushed local commits one by one and executes individual HTTP requests for each commit:
+The `flair seqpush` (Sequential Push) command implements the legacy 3-step per-commit RPC upload loop. Instead of the atomic 4-phase manifest handshake used by `flair push`, `seqpush` iterates through unpushed local commits one by one and executes individual HTTP requests for each commit:
 
-1. **Step 1/5: Initiate Session** (`POST /api/.../commit/create/initiate`): Requests a per-commit session ID and initiate JWT token.
-2. **Step 2/5: Check zkML Uniqueness** (`POST /api/.../commit/create/zkml-check`): Verifies zkML proof hash uniqueness against existing commits.
-3. **Step 3/5: Upload zkML Proof** (`POST /api/.../commit/create/zkml-upload`): Uploads proof, settings, and verification key files.
-4. **Step 4/5: Upload Parameters** (`POST /api/.../commit/create/params-upload`): Uploads checkpoint or delta parameter tensors.
-5. **Step 5/5: Finalize Commit** (`POST /api/.../commit/create/finalize`): Signs and finalizes the single commit.
+1. **Step 1/3: Initiate Session** (`POST /api/.../commit/create/initiate`): Requests a per-commit session ID and initiate JWT token.
+2. **Step 2/3: Upload Parameters** (`POST /api/.../commit/create/params-upload`): Uploads checkpoint or delta parameter tensors.
+3. **Step 3/3: Finalize Commit** (`POST /api/.../commit/create/finalize`): Signs and finalizes the single commit.
 
 ### Usage
 

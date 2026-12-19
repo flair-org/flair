@@ -33,8 +33,6 @@ def _create_staged_commit(cwd: Path, dummy_pytorch_model, cli_runner):
     assert res_add.exit_code == 0
     res_params = cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"])
     assert res_params.exit_code == 0
-    res_zkp = cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"])
-    assert res_zkp.exit_code == 0
     res_commit = cli_runner.invoke(app, ["commit", "-m", "Local-first test commit"])
     assert res_commit.exit_code == 0
 
@@ -437,11 +435,9 @@ def test_seqpush_legacy_flow(
         assert res_seq.exit_code == 0, f"seqpush failed: {res_seq.output}"
         assert "Sequential push complete!" in res_seq.output
 
-    # Assert seqpush uses the legacy 5-step commit creation route family.
+    # Assert seqpush uses the legacy commit creation route family (without ZKP).
     seqpush_endpoints = (
         "commit/create/initiate",
-        "commit/create/zkml-check",
-        "commit/create/zkml-upload",
         "commit/create/params-upload",
         "commit/create/finalize",
     )

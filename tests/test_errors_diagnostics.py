@@ -26,14 +26,10 @@ def test_match_endpoint_category():
     assert _match_endpoint_category("/api/repo/hash/abc/branch/name/main") == "branch_get"
     assert _match_endpoint_category("/api/repo/hash/abc/branch") == "branch_list"
     assert _match_endpoint_category("/api/repo/hash/abc/branch/hash/def/commit/create/initiate") == "commit_initiate"
-    assert _match_endpoint_category("/api/repo/hash/abc/branch/hash/def/commit/create/zkml-check") == "commit_zkml_check"
-    assert _match_endpoint_category("/api/repo/hash/abc/branch/hash/def/commit/create/zkml-upload") == "commit_zkml_upload"
     assert _match_endpoint_category("/api/repo/hash/abc/branch/hash/def/commit/create/params-upload") == "commit_params_upload"
     assert _match_endpoint_category("/api/repo/hash/abc/branch/hash/def/commit/create/finalize") == "commit_finalize"
     seqpush_endpoint_categories = {
         "initiate": "commit_initiate",
-        "zkml-check": "commit_zkml_check",
-        "zkml-upload": "commit_zkml_upload",
         "params-upload": "commit_params_upload",
         "finalize": "commit_finalize",
     }
@@ -83,12 +79,6 @@ def test_format_api_error_basemodel():
 
 
 def test_format_api_error_commit_conflicts():
-    # 409 ZKML proof duplicate
-    summary, cause, fix, exit_code = format_api_error(409, "/commit/create/zkml-check")
-    assert "Conflict" in cause
-    assert "identical ZKML proof" in cause
-    assert exit_code == 1
-
     # 409 Commit collision on finalize
     summary, cause, fix, exit_code = format_api_error(409, "/commit/create/finalize")
     assert "concurrent push collision" in cause

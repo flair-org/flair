@@ -194,58 +194,6 @@ _OPENAPI_ERROR_MAP: dict[str, dict[int, tuple[str, str]]] = {
             "Backend session generation failure. Please try pushing again."
         ),
     },
-    "commit_zkml_check": {
-        400: (
-            "Malformed ZKML proof payload or invalid proof parameters.",
-            "Regenerate proof using 'flair zkp create --model <model>'."
-        ),
-        401: (
-            "Authentication required to check ZKML proof.",
-            "Run 'flair auth login' to renew your session."
-        ),
-        403: (
-            "Commit session token expired or unauthorized.",
-            "Re-run 'flair push' to initiate a fresh commit session."
-        ),
-        404: (
-            "Commit session or target branch was not found.",
-            "Session timed out. Re-run 'flair push' to initiate a fresh session."
-        ),
-        409: (
-            "Conflict: an identical ZKML proof already exists in this repository.",
-            "Model parameters produced a duplicate proof. Train further or update weights before committing."
-        ),
-        500: (
-            "Server proof verification engine failure.",
-            "Backend proof verifier error. Please try again later."
-        ),
-    },
-    "commit_zkml_upload": {
-        400: (
-            "Missing required ZKML proof files (proof, settings, or verification key).",
-            "Verify all proof files exist in .flair/.zkp and recreate if needed."
-        ),
-        401: (
-            "Authentication required to upload ZKML proof.",
-            "Run 'flair auth login' to sign in."
-        ),
-        403: (
-            "Invalid or expired commit session token.",
-            "Re-run 'flair push' to establish a fresh session."
-        ),
-        404: (
-            "Commit session was not found on server.",
-            "Session expired. Re-run 'flair push'."
-        ),
-        409: (
-            "ZKML proof upload conflict.",
-            "Concurrent upload detected. Re-run 'flair push'."
-        ),
-        500: (
-            "Server failed to store ZKML artifacts to IPFS storage.",
-            "Storage pinning error on server. Please try again later."
-        ),
-    },
     "commit_params_upload": {
         400: (
             "Parameter file missing or parameter hash does not match computed digest.",
@@ -408,10 +356,6 @@ def _match_endpoint_category(endpoint_or_url: str) -> str:
         return "branch_list"
     if "/commit/create/initiate" in e:
         return "commit_initiate"
-    if "/commit/create/zkml-check" in e:
-        return "commit_zkml_check"
-    if "/commit/create/zkml-upload" in e:
-        return "commit_zkml_upload"
     if "/commit/create/params-upload" in e:
         return "commit_params_upload"
     if "/commit/create/finalize" in e:

@@ -628,7 +628,6 @@ def test_seqpush_succeeds_without_ssh_keys_and_omits_signature_fields(
     dummy_pytorch_model(model_path)
     assert cli_runner.invoke(app, ["add"]).exit_code == 0
     assert cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"]).exit_code == 0
-    assert cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"]).exit_code == 0
     assert cli_runner.invoke(app, ["commit", "-m", "Session-attested commit"]).exit_code == 0
 
     captured_finalize_payloads = []

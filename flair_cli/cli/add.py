@@ -19,7 +19,7 @@ def add(
     """Create a new local commit.
     
     This creates a commit JSON file in .flair/.local_commits/ with a UUIDv4 hash.
-    The commit will be associated with any params and ZKP files created next.
+    The commit will be associated with any params files created next.
     
     Examples:
       flair add           # Creates a new local commit
@@ -36,7 +36,7 @@ def add(
         latest_commit = _get_latest_local_commit()
         if latest_commit:
             commit_data, commit_dir = latest_commit
-            if commit_data.get("params") is None or commit_data.get("zkp") is None or commit_data.get("message") is None:
+            if commit_data.get("params") is None or commit_data.get("message") is None:
                 if force:
                     import shutil
                     if commit_dir.exists():
@@ -47,8 +47,8 @@ def add(
                     console.print(f"[yellow]The current commit ({commit_data.get('commitHash')[:8]}...) is incomplete:[/yellow]")
                     if commit_data.get("params") is None:
                         console.print("[yellow]  • Missing: params (run 'flair params create')[/yellow]")
-                    if commit_data.get("zkp") is None:
-                        console.print("[yellow]  • Missing: ZKP proof (run 'flair zkp create')[/yellow]")
+                    if commit_data.get("message") is None:
+                        console.print("[yellow]  • Missing: message (run 'flair commit -m \"Your message\"')[/yellow]")
                     console.print("[yellow]Complete the current commit or run 'flair add --force' to discard it.[/yellow]")
                     raise typer.Exit(code=1)
         
@@ -76,7 +76,6 @@ def add(
             "architecture": repo_config.get("metadata", {}).get("framework") or repo_config.get("framework", "unknown"),
             "params": None,         # Will be filled by flair params create
             "deltaParams": None,    # Will be filled by flair params create (if not genesis)
-            "zkp": None,            # Will be filled by flair zkp create
             "metrics": None,        # Optional, filled using flair metrics command set
             "message": None,        # Will be filled by flair commit
             "commitType": None,     # Will be filled by flair commit (CHECKPOINT or DELTA)
@@ -101,9 +100,8 @@ def add(
         console.print(f"  Location: .flair/.local_commits/{commit_hash}/")
         console.print(f"\n[dim]Next steps:[/dim]")
         console.print(f"  1. Run 'flair params create' to add model parameters")
-        console.print(f"  2. Run 'flair zkp create' to generate zero-knowledge proof")
-        console.print(f"  3. Run 'flair commit -m \"Your message\"' to finalize commit")
-        console.print(f"  4. Run 'flair push' to upload commit to repository")
+        console.print(f"  2. Run 'flair commit -m \"Your message\"' to finalize commit")
+        console.print(f"  3. Run 'flair push' to upload commit to repository")
         
     except Exception as e:
         console.print(f"[red]✗ Failed to create commit: {str(e)}[/red]")

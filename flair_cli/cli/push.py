@@ -270,7 +270,7 @@ def push(
     Executes an atomic 4-phase synchronization:
     1. Submits push manifest to negotiate missing commits and tokens.
     2. Immediately reconciles and exits if branch is already up-to-date.
-    3. Serially uploads only missing parameter and ZKP artifacts.
+    3. Serially uploads only missing parameter artifacts.
     4. Batch finalizes signed envelopes atomically and updates branch HEAD.
     5. Reconciles local UUID commits with authoritative SHA-256 hashes.
     """
@@ -302,7 +302,7 @@ def push(
         
         if not commits_to_push:
             console.print("[yellow]No complete commits to push.[/yellow]")
-            console.print("[dim]Ensure commits have params, ZKP, and are finalized with 'flair commit -m'.[/dim]")
+            console.print("[dim]Ensure commits have params and are finalized with 'flair commit -m'.[/dim]")
             raise typer.Exit(0)
         
         console.print("[dim]Verifying local commit chain integrity...[/dim]")
@@ -455,7 +455,6 @@ def push(
                         else None
                     ),
                     "params": c_data.get("params"),
-                    "zkp": c_data.get("zkp"),
                     "metrics": c_data.get("metrics")
                 }
                 for c_data, c_dir in commits_to_push
@@ -617,79 +616,10 @@ def push(
             session_id = missing_item["sessionId"]
             initiate_token = missing_item["initiateToken"]
 
-            # 1. ZKP Proof Upload (if needed and not already supplied by retry receipt)
-            zkml_receipt_token = missing_item.get("zkmlReceiptToken")
+            # Upload Parameters (if needed and not already supplied by retry receipt)
             params_receipt_token = missing_item.get("paramsReceiptToken")
             params_ipfs_id = missing_item.get("paramsIpfsId")
-            zkml_token = missing_item.get("zkmlToken", "")
 
-            if missing_item.get("needsZkp") and not zkml_receipt_token:
-                zkp_info = c_data.get("zkp") or {}
-                proof_file = c_dir / zkp_info.get("proof_file", "proof.zlib")
-                vk_file = c_dir / zkp_info.get("verification_key_file", "verification_key.zlib")
-                settings_file = c_dir / zkp_info.get("settings_file", "settings.zlib")
-
-                if not all([proof_file.exists(), vk_file.exists(), settings_file.exists()]):
-                    console.print(f"[red]✗ Commit {idx}: ZKP files missing for non-checkpoint commit.[/red]")
-                    raise typer.Exit(code=1)
-
-                if use_direct_s3:
-                    for zk_type, zk_path in (
-                        ("zkml_proof", proof_file),
-                        ("zkml_settings", settings_file),
-                        ("zkml_vk", vk_file),
-                    ):
-                        zk_resp = upload_artifact_direct(
-                            repo_hash=repo_hash,
-                            file_path=zk_path,
-                            artifact_type=zk_type,
-                            push_session_id=push_session_id,
-                            direct_config=direct_upload_cfg,
-                            presign_fn=api_client.push_upload_presign,
-                            parts_fn=api_client.push_upload_parts,
-                            complete_fn=api_client.push_upload_complete,
-                            file_extension=zk_path.suffix.lower() or ".zlib",
-                            commit_session_id=session_id,
-                            initiate_token=initiate_token,
-                            zkml_token=zkml_token,
-                        )
-                        if zk_resp.get("zkmlReceiptToken"):
-                            zkml_receipt_token = zk_resp["zkmlReceiptToken"]
-                else:
-                    with _client_with_auth() as client:
-                        data = {
-                            "sessionId": session_id,
-                            "initiateToken": initiate_token,
-                            "zkmlToken": zkml_token,
-                        }
-                        with open(proof_file, "rb") as f_p, open(settings_file, "rb") as f_s, open(vk_file, "rb") as f_v:
-                            files = {
-                                "proof": ("proof.zlib", f_p.read(), "application/octet-stream"),
-                                "settings": ("settings.zlib", f_s.read(), "application/octet-stream"),
-                                "verification_key": ("verification_key.zlib", f_v.read(), "application/octet-stream"),
-                            }
-                            r_zkp = client.post(
-                                f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload",
-                                files=files,
-                                data=data,
-                            )
-                            r_zkp.raise_for_status()
-                            zkml_receipt_token = r_zkp.json().get("zkmlReceiptToken")
-            elif commit_type == "CHECKPOINT" and not zkml_receipt_token and not use_direct_s3:
-                # Legacy proxy checkpoint proof bypass call (direct_s3 auto-bypasses inside params upload)
-                with _client_with_auth() as client:
-                    r_zkp = client.post(
-                        f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload",
-                        data={"sessionId": session_id, "initiateToken": initiate_token, "zkmlToken": zkml_token},
-                    )
-                    r_zkp.raise_for_status()
-                    zkml_receipt_token = r_zkp.json().get("zkmlReceiptToken")
-
-            if not zkml_receipt_token and not (use_direct_s3 and commit_type == "CHECKPOINT"):
-                console.print(f"[red]✗ Commit {idx}: Failed to obtain ZKML receipt token[/red]")
-                raise typer.Exit(code=1)
-
-            # 2. Parameters Upload (if needed and not already supplied by retry receipt)
             params_info = c_data.get("params") or {}
             params_file = c_dir / params_info.get("file", "params.pt")
             if not params_file.exists():
@@ -711,14 +641,10 @@ def push(
                         file_extension=params_file.suffix.lower() or ".bin",
                         commit_session_id=session_id,
                         initiate_token=initiate_token,
-                        zkml_token=zkml_token if (commit_type == "CHECKPOINT" and not zkml_receipt_token) else None,
-                        zkml_receipt_token=zkml_receipt_token,
                         expected_sha256=param_hash,
                     )
                     params_receipt_token = p_data.get("paramsReceiptToken")
                     params_ipfs_id = p_data.get("paramsIpfsId")
-                    if p_data.get("zkmlReceiptToken") and not zkml_receipt_token:
-                        zkml_receipt_token = p_data["zkmlReceiptToken"]
                 else:
                     with _client_with_auth() as client:
                         with open(params_file, "rb") as pf:
@@ -726,7 +652,6 @@ def push(
                         data = {
                             "sessionId": session_id,
                             "initiateToken": initiate_token,
-                            "zkmlReceiptToken": zkml_receipt_token,
                             "paramHash": param_hash,
                         }
                         r_params = client.post(
@@ -739,10 +664,6 @@ def push(
                         params_receipt_token = p_data.get("paramsReceiptToken")
                         params_ipfs_id = p_data.get("paramsIpfsId")
 
-            if not zkml_receipt_token:
-                console.print(f"[red]✗ Commit {idx}: Failed to obtain ZKML receipt token[/red]")
-                raise typer.Exit(code=1)
-
             if not params_receipt_token:
                 console.print(f"[red]✗ Commit {idx}: Failed to obtain parameters receipt token[/red]")
                 raise typer.Exit(code=1)
@@ -750,7 +671,6 @@ def push(
             staged_upload_receipts[local_id] = {
                 "sessionId": session_id,
                 "initiateToken": initiate_token,
-                "zkmlReceiptToken": zkml_receipt_token,
                 "paramsReceiptToken": params_receipt_token,
                 "paramsIpfsId": params_ipfs_id or "",
                 "paramHash": param_hash
@@ -804,7 +724,6 @@ def push(
                 "localCommitHash": local_id,
                 "sessionId": receipts["sessionId"],
                 "initiateToken": receipts["initiateToken"],
-                "zkmlReceiptToken": receipts["zkmlReceiptToken"],
                 "paramsReceiptToken": receipts["paramsReceiptToken"],
                 "signedAt": signed_at,
                 "message": message,
@@ -1057,30 +976,8 @@ def seqpush(
                 console.print(f"[red]✗ Commit {idx}: Parameters file not found[/red]")
                 raise typer.Exit(code=1)
 
-            zkp_info = commit_data.get("zkp")
-            is_checkpoint = commit_type == "CHECKPOINT"
-            zkp_files = {}
-            if not is_checkpoint:
-                if not zkp_info:
-                    console.print(f"[red]✗ Commit {idx}: ZKP info missing[/red]")
-                    raise typer.Exit(code=1)
-                proof_file = commit_dir / zkp_info.get("proof_file", "proof.zlib")
-                vk_file = commit_dir / zkp_info.get("verification_key_file", "verification_key.zlib")
-                settings_file = commit_dir / zkp_info.get("settings_file", "settings.zlib")
-                if not all([proof_file.exists(), vk_file.exists(), settings_file.exists()]):
-                    console.print(f"[red]✗ Commit {idx}: ZKP files missing[/red]")
-                    raise typer.Exit(code=1)
-                zkp_files = {
-                    "proof_file": proof_file,
-                    "vk_file": vk_file,
-                    "settings_file": settings_file,
-                    "proof_cid": zkp_info.get("proof_cid"),
-                    "vk_cid": zkp_info.get("verification_key_cid"),
-                    "settings_cid": zkp_info.get("settings_cid"),
-                }
-
             # Step 1: Initiate
-            console.print("[cyan]Step 1/5: Initiating commit session...[/cyan]")
+            console.print("[cyan]Step 1/3: Initiating commit session...[/cyan]")
             with _c_auth() as client:
                 response = client.post(
                     f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/initiate",
@@ -1091,52 +988,20 @@ def seqpush(
             session_id = init_data.get("sessionId")
             initiate_token = init_data.get("initiateToken")
 
-            # Step 2: ZKML check
-            console.print("[cyan]Step 2/5: Checking ZKML proof uniqueness...[/cyan]")
-            with _c_auth() as client:
-                req_data = {"sessionId": session_id, "initiateToken": initiate_token, "isCheckpoint": is_checkpoint}
-                if not is_checkpoint:
-                    req_data.update({"proofCid": zkp_files["proof_cid"], "settingsCid": zkp_files["settings_cid"], "vkCid": zkp_files["vk_cid"]})
-                response = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-check", json=req_data)
-                response.raise_for_status()
-                zkml_check_data = response.json()
-            if zkml_check_data.get("unique") is False:
-                console.print(f"[red]✗ Commit {idx}: {zkml_check_data.get('message', 'Duplicate zkML proof detected')}[/red]")
-                raise typer.Exit(code=1)
-            zkml_token = zkml_check_data.get("zkmlToken")
-
-            # Step 3: ZKML upload
-            console.print("[cyan]Step 3/5: Uploading ZKML proofs...[/cyan]")
-            with _c_auth() as client:
-                data = {"sessionId": session_id, "initiateToken": initiate_token, "zkmlToken": zkml_token}
-                if is_checkpoint:
-                    response = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload", data=data)
-                else:
-                    with open(zkp_files["proof_file"], "rb") as f_p, open(zkp_files["settings_file"], "rb") as f_s, open(zkp_files["vk_file"], "rb") as f_v:
-                        files = {
-                            "proof": ("proof.zlib", f_p.read(), "application/octet-stream"),
-                            "settings": ("settings.zlib", f_s.read(), "application/octet-stream"),
-                            "verification_key": ("verification_key.zlib", f_v.read(), "application/octet-stream")
-                        }
-                        response = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/zkml-upload", files=files, data=data)
-                response.raise_for_status()
-                zkml_upload_data = response.json()
-            zkml_receipt_token = zkml_upload_data.get("zkmlReceiptToken")
-
-            # Step 4: Upload parameters
-            console.print("[cyan]Step 4/5: Uploading parameters...[/cyan]")
+            # Step 2: Upload parameters
+            console.print("[cyan]Step 2/3: Uploading parameters...[/cyan]")
             param_hash = _compute_param_hash(params_file)
             with _c_auth() as client:
                 with open(params_file, "rb") as pf:
                     files = {"params": (params_file.name, pf.read(), "application/octet-stream")}
-                data = {"sessionId": session_id, "initiateToken": initiate_token, "zkmlReceiptToken": zkml_receipt_token, "paramHash": param_hash}
+                data = {"sessionId": session_id, "initiateToken": initiate_token, "paramHash": param_hash}
                 response = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/params-upload", files=files, data=data)
                 response.raise_for_status()
                 params_upload_data = response.json()
             params_receipt_token = params_upload_data.get("paramsReceiptToken")
 
-            # Step 5: Finalize
-            console.print("[cyan]Step 5/5: Finalizing commit...[/cyan]")
+            # Step 3: Finalize
+            console.print("[cyan]Step 3/3: Finalizing commit...[/cyan]")
             session_jti = extract_jti_from_jwt(initiate_token)
             signed_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
             raw_merged_parents = commit_data.get("mergedParentHashes")
@@ -1157,7 +1022,6 @@ def seqpush(
             finalize_payload = {
                 "sessionId": session_id,
                 "initiateToken": initiate_token,
-                "zkmlReceiptToken": zkml_receipt_token,
                 "paramsReceiptToken": params_receipt_token,
                 "signedAt": signed_at,
                 "message": message,

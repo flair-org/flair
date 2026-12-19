@@ -327,11 +327,7 @@ def test_full_multi_actor_federated_lifecycle(
         res_params_a = cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"])
         assert res_params_a.exit_code == 0, f"Actor A params create failed: {res_params_a.output}"
 
-        # Step 3: flair zkp create
-        res_zkp_a = cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"])
-        assert res_zkp_a.exit_code == 0, f"Actor A zkp create failed: {res_zkp_a.output}"
-
-        # Step 4: flair commit
+        # Step 3: flair commit
         res_commit_a = cli_runner.invoke(app, ["commit", "-m", "Initial base checkpoint from Actor A"])
         assert res_commit_a.exit_code == 0, f"Actor A commit failed: {res_commit_a.output}"
 
@@ -383,11 +379,7 @@ def test_full_multi_actor_federated_lifecycle(
         res_params_b = cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"])
         assert res_params_b.exit_code == 0, f"Actor B params create failed: {res_params_b.output}"
 
-        # Step 3: zkp create
-        res_zkp_b = cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"])
-        assert res_zkp_b.exit_code == 0, f"Actor B zkp create failed: {res_zkp_b.output}"
-
-        # Step 4: commit
+        # Step 3: commit
         res_commit_b = cli_runner.invoke(app, ["commit", "-m", "Contributor training update from Actor B"])
         assert res_commit_b.exit_code == 0, f"Actor B commit failed: {res_commit_b.output}"
 

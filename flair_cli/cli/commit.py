@@ -276,7 +276,6 @@ def finalize(
     Prerequisites:
     - Run 'flair add' to create a local commit
     - Run 'flair params create' to add model parameters
-    - Run 'flair zkp create' to generate zero-knowledge proof
     
     Examples:
       flair commit -m "Initial model commit"
@@ -298,15 +297,10 @@ def finalize(
         commit_data, commit_dir = latest_commit
         commit_hash = commit_data.get("commitHash")
         
-        # Check prerequisites: params and zkp must exist
+        # Check prerequisites: params must exist
         if commit_data.get("params") is None:
             console.print("[red]✗ Missing model parameters.[/red]")
             console.print("[yellow]Run 'flair params create' first.[/yellow]")
-            raise typer.Exit(code=1)
-        
-        if commit_data.get("zkp") is None:
-            console.print("[red]✗ Missing zero-knowledge proof.[/red]")
-            console.print("[yellow]Run 'flair zkp create' first.[/yellow]")
             raise typer.Exit(code=1)
         
         # Check if this commit has already been finalized

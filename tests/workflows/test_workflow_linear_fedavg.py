@@ -72,7 +72,6 @@ def test_scenario_a_linear_fedavg(
 
         assert cli_runner.invoke(app, ["add"]).exit_code == 0
         assert cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"]).exit_code == 0
-        assert cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"]).exit_code == 0
         assert cli_runner.invoke(app, ["commit", "-m", "Initial base checkpoint from Actor A"]).exit_code == 0
 
         res_push_a = cli_runner.invoke(app, ["push"])
@@ -107,7 +106,6 @@ def test_scenario_a_linear_fedavg(
 
         assert cli_runner.invoke(app, ["add"]).exit_code == 0
         assert cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"]).exit_code == 0
-        assert cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"]).exit_code == 0
         assert cli_runner.invoke(app, ["commit", "-m", "Contributor training update from Actor B"]).exit_code == 0
 
         res_push_b = cli_runner.invoke(app, ["push"])

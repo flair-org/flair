@@ -19,7 +19,6 @@ dependencies = [
 	"tf2onnx>=1.15,<2",
 	"tensorflow>=2.15,<3",
 	"torch>=2.2,<3",
-	"ezkl>=0.4.0",
 	"cryptography>=43,<44",
 	"paramiko>=3.5,<4",
 ]
@@ -47,7 +46,6 @@ onnx = "^1.16"
 tf2onnx = "^1.15"
 tensorflow = "^2.15"
 torch = "^2.2"
-ezkl = ">=0.4.0"
 cryptography = "^43.0"
 paramiko = "^3.5"
 
@@ -60,6 +58,5 @@ testpaths = ["tests"]
 markers = [
     "command: atomic Tier 1 CLI command tests",
     "workflow: end-to-end Tier 2 multi-actor workflow scenarios",
-    "crypto: heavy zero-knowledge proof circuit compilation tests",
     "integration: integration tests requiring mock services",
 ]

@@ -80,15 +80,11 @@ def clone(
         flair_dir = local_dir / ".flair"
         flair_dir.mkdir(exist_ok=True)
         
-        # Create .params, .zkp (for local artifacts), .prev_params, .prev_zkp (for downloaded artifacts)
+        # Create .params (for local artifacts) and .prev_params (for downloaded artifacts)
         params_dir = flair_dir / ".params"
         params_dir.mkdir(exist_ok=True)
-        zkp_dir = flair_dir / ".zkp"
-        zkp_dir.mkdir(exist_ok=True)
         prev_params_dir = flair_dir / ".prev_params"
         prev_params_dir.mkdir(exist_ok=True)
-        prev_zkp_dir = flair_dir / ".prev_zkp"
-        prev_zkp_dir.mkdir(exist_ok=True)
         
         # Save repository metadata
         repo_file = flair_dir / "repo.json"
@@ -186,7 +182,7 @@ def clone(
             if not selected_branch and branches:
                 selected_branch = branches[0]       # chooses first branch if no default set
 
-        # Download latest params and zkml proofs for the selected branch
+        # Download latest params for the selected branch
         if selected_branch:
             latest_commit = selected_branch.get("latestCommit") or {}
             params = (latest_commit.get("params") or {}).get("ipfsObject")
@@ -195,15 +191,6 @@ def clone(
                 target = flair_dir / ".params" / f"params{ext if ext else ''}"
                 console.print(f"[dim]Downloading params for {selected_branch.get('name')}...[/dim]")
                 _download_file(params["uri"], target)
-
-            zkml = (latest_commit.get("params") or {}).get("ZKMLProof") or {}
-            for key, label in [("proof", "proof"), ("settings", "settings"), ("verification_key", "verification_key")]:
-                obj = zkml.get(key)
-                if obj and obj.get("uri"):
-                    ext = _ensure_ext(obj.get("extension") or "zlib")
-                    target = flair_dir / ".zkp" / f"{label}{ext if ext else ''}"
-                    console.print(f"[dim]Downloading {label.replace('_', ' ')} for {selected_branch.get('name')}...[/dim]")
-                    _download_file(obj["uri"], target)
 
         # Display clone info
         console.print(f"✓ Repository cloned successfully!", style="green")

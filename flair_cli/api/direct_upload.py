@@ -152,8 +152,6 @@ def upload_artifact_direct(
     base_model_upload_token: str | None = None,
     commit_session_id: str | None = None,
     initiate_token: str | None = None,
-    zkml_token: str | None = None,
-    zkml_receipt_token: str | None = None,
     expected_sha256: str | None = None,
     storage_client_factory: Callable[[], httpx.Client] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
@@ -200,10 +198,6 @@ def upload_artifact_direct(
         presign_payload["commitSessionId"] = commit_session_id
     if initiate_token:
         presign_payload["initiateToken"] = initiate_token
-    if zkml_token:
-        presign_payload["zkmlToken"] = zkml_token
-    if zkml_receipt_token:
-        presign_payload["zkmlReceiptToken"] = zkml_receipt_token
 
     grant = presign_fn(repo_hash, presign_payload)
 
@@ -243,10 +237,6 @@ def upload_artifact_direct(
             complete_payload["commitSessionId"] = commit_session_id
         if initiate_token:
             complete_payload["initiateToken"] = initiate_token
-        if zkml_token:
-            complete_payload["zkmlToken"] = zkml_token
-        if zkml_receipt_token:
-            complete_payload["zkmlReceiptToken"] = zkml_receipt_token
 
         return complete_fn(repo_hash, complete_payload)
 
@@ -349,9 +339,5 @@ def upload_artifact_direct(
         complete_payload["commitSessionId"] = commit_session_id
     if initiate_token:
         complete_payload["initiateToken"] = initiate_token
-    if zkml_token:
-        complete_payload["zkmlToken"] = zkml_token
-    if zkml_receipt_token:
-        complete_payload["zkmlReceiptToken"] = zkml_receipt_token
 
     return complete_fn(repo_hash, complete_payload)

@@ -54,9 +54,7 @@ def add_remote(
     flair_dir = _get_flair_dir()
     flair_dir.mkdir(parents=True, exist_ok=True)
     (flair_dir / ".params").mkdir(exist_ok=True)
-    (flair_dir / ".zkp").mkdir(exist_ok=True)
     (flair_dir / ".prev_params").mkdir(exist_ok=True)
-    (flair_dir / ".prev_zkp").mkdir(exist_ok=True)
     (flair_dir / ".local_commits").mkdir(exist_ok=True)
 
     # Save repo metadata

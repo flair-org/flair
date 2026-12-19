@@ -314,7 +314,6 @@ def create_merge_candidate(
                 "source": "local-fedavg",
             },
             "deltaParams": None,
-            "zkp": None,
             "metrics": {
                 "num_examples": int(sum(weights))
             },

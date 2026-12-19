@@ -141,37 +141,8 @@ def mock_ssh_agent():
 
 @pytest.fixture
 def mock_zkp():
-    """
-    Mocks ZKP proof creation and verification so tests run quickly without requiring EZKL compilation.
-    Bypasses asyncio socketpair hangs on Windows.
-    """
-    fake_loop = FakeLoop()
-
-    def fake_run(coro):
-        if hasattr(coro, "close"):
-            try:
-                coro.close()
-            except Exception:
-                pass
-        try:
-            from flair_cli.cli.utils.local_commits import _get_latest_local_commit
-            res = _get_latest_local_commit()
-            if res:
-                _, cdir = res
-                (cdir / "proof.zlib").write_bytes(b"dummy_proof_bytes")
-                (cdir / "verification_key.zlib").write_bytes(b"dummy_vk_bytes")
-                (cdir / "settings.zlib").write_bytes(b"dummy_settings_bytes")
-        except Exception:
-            pass
-
-    fake_loop.run_until_complete = fake_run
-
-    with patch("flair_cli.cli.zkp.asyncio.new_event_loop", return_value=fake_loop), \
-         patch("flair_cli.cli.zkp.asyncio.set_event_loop"), \
-         patch("flair_cli.cli.zkp._verify_proof_with_ezkl", return_value=True), \
-         patch("flair_cli.cli.zkp._compute_cid_v1_raw", return_value="bafybeidummymockcid"), \
-         patch("flair_cli.cli.zkp._convert_to_onnx", side_effect=lambda p, f: p.with_suffix(".onnx")):
-        yield
+    """No-op compatibility fixture retained after extracting ZKP into flair-zkp."""
+    yield
 
 
 @pytest.fixture

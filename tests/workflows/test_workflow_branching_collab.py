@@ -67,7 +67,6 @@ def test_scenario_b_branching_collab(
         assert cli_runner.invoke(app, ["basemodel", "add", "model.pt"]).exit_code == 0
         assert cli_runner.invoke(app, ["add"]).exit_code == 0
         assert cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"]).exit_code == 0
-        assert cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"]).exit_code == 0
         assert cli_runner.invoke(app, ["commit", "-m", "Baseline commit on main"]).exit_code == 0
         assert cli_runner.invoke(app, ["push"]).exit_code == 0
 
@@ -104,7 +103,6 @@ def test_scenario_b_branching_collab(
         dummy_pytorch_model(model_b)
         assert cli_runner.invoke(app, ["add"]).exit_code == 0
         assert cli_runner.invoke(app, ["params", "create", "--model", "model.pt", "--classes", "cat,dog"]).exit_code == 0
-        assert cli_runner.invoke(app, ["zkp", "create", "--model", "model.pt"]).exit_code == 0
         assert cli_runner.invoke(app, ["commit", "-m", "LoRA experiment checkpoint"]).exit_code == 0
 
         # Verify commit exists in .flair/.local_commits

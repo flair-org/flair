@@ -29,20 +29,6 @@ def _is_params_present(commit_data: dict, commit_dir: Path) -> bool:
     return (commit_dir / params_info["file"]).exists()
 
 
-def _is_zkp_present(commit_data: dict, commit_dir: Path) -> bool:
-    if commit_data.get("commitType") == "CHECKPOINT":
-        return True
-    zkp_info = commit_data.get("zkp")
-    if not zkp_info:
-        return False
-
-
-    proof_file = commit_dir / zkp_info.get("proof_file", "proof.zlib")
-    vk_file = commit_dir / zkp_info.get("verification_key_file", "verification_key.zlib")
-    settings_file = commit_dir / zkp_info.get("settings_file", "settings.zlib")
-    return all([proof_file.exists(), vk_file.exists(), settings_file.exists()])
-
-
 def _is_message_present(commit_data: dict) -> bool:
     return bool(commit_data.get("message"))
 
@@ -51,7 +37,6 @@ def _is_commit_complete(commit_data: dict, commit_dir: Path) -> bool:
     return (
         bool(commit_data.get("commitType"))
         and _is_params_present(commit_data, commit_dir)
-        and _is_zkp_present(commit_data, commit_dir)
         and _is_message_present(commit_data)
     )
 
@@ -118,7 +103,6 @@ def status() -> None:
     local_latest = _get_latest_local_commit()
     has_unfinished = False
     params_ok = False
-    zkp_ok = False
     message_ok = False
     local_commit_hash = None
 
@@ -126,7 +110,6 @@ def status() -> None:
         local_commit_data, local_commit_dir = local_latest
         local_commit_hash = local_commit_data.get("commitHash")
         params_ok = _is_params_present(local_commit_data, local_commit_dir)
-        zkp_ok = _is_zkp_present(local_commit_data, local_commit_dir)
         message_ok = _is_message_present(local_commit_data)
         has_unfinished = not _is_commit_complete(local_commit_data, local_commit_dir)
 
@@ -140,7 +123,6 @@ def status() -> None:
     console.print(f"Current local commit: {_short_hash(local_commit_hash)}")
     console.print(f"Unfinished local commit: {'yes' if has_unfinished else 'no'}")
     console.print(f"Params: {mark(params_ok)}")
-    console.print(f"ZKP: {mark(zkp_ok)}")
     console.print(f"Message: {mark(message_ok)}")
     console.print(f"Unpushed commits: {unpushed_count}")
 

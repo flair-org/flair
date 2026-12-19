@@ -65,12 +65,7 @@ def test_metrics_lifecycle(multi_actor_env, mock_backend, cli_runner):
     assert "0.945" in res_show.output
     assert "0.152" in res_show.output
 
-    # 5. Verify unproven metrics
-    res_verify = cli_runner.invoke(app, ["metrics", "verify"])
-    assert res_verify.exit_code == 0
-    assert "self-reported" in res_verify.output.lower() or "unverified" in res_verify.output.lower()
-
-    # 6. Reset metrics
+    # 5. Reset metrics
     res_reset = cli_runner.invoke(app, ["metrics", "reset"])
     assert res_reset.exit_code == 0
     assert "metrics reset" in res_reset.output.lower()

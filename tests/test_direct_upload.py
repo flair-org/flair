@@ -213,7 +213,7 @@ def test_upload_artifact_direct_multipart_with_part_refresh(tmp_path: Path):
         complete_fn=complete_fn,
         commit_session_id="cs-1",
         initiate_token="init-jwt",
-        zkml_token="ckpt-zkml-jwt",
+        expected_sha256=None,
         storage_client_factory=lambda: fake_s3,
     )
 
@@ -348,5 +348,4 @@ def test_push_command_uses_direct_s3_for_basemodel_checkpoint_and_skips_proxy(
         mock_proxy_bm.assert_not_called()
         final_payload = mock_finalize.call_args[0][1]
         assert final_payload["baseModelReceiptToken"] == "bm-receipt-jwt"
-        assert final_payload["commits"][0]["zkmlReceiptToken"] == "zkml-ckpt-receipt-jwt"
         assert final_payload["commits"][0]["paramsReceiptToken"] == "params-receipt-jwt"

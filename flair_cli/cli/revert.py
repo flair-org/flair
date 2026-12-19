@@ -202,43 +202,16 @@ def revert(
         console.print(f"  Path: {revert_commit_dir}")
         console.print(f"  Params saved: {params_filename} ({size_mb:.2f} MB)\n")
         
-        # Copy parent's ZKP files to revert commit (proof is same since parameters are same)
-        console.print("[cyan]Step 3/4: Copying ZKP files...[/cyan]")
+        # Load parent commit metadata
         parent_commit_result = _get_commit_by_hash(parent_commit_hash)
         if not parent_commit_result:
             console.print("[red]✗ Parent commit not found[/red]")
             raise typer.Exit(code=1)
         
-        _, parent_commit_dir = parent_commit_result
         parent_commit_data, _ = parent_commit_result
         
-        zkp_info = parent_commit_data.get("zkp")
-        zkp_copied = False
-        
-        if zkp_info:
-            try:
-                # Copy ZKP files from parent
-                proof_file = parent_commit_dir / zkp_info.get("proof_file", "proof.zlib")
-                vk_file = parent_commit_dir / zkp_info.get("verification_key_file", "verification_key.zlib")
-                settings_file = parent_commit_dir / zkp_info.get("settings_file", "settings.zlib")
-                
-                if all([proof_file.exists(), vk_file.exists(), settings_file.exists()]):
-                    # Copy files to revert commit directory
-                    shutil.copy2(proof_file, revert_commit_dir / proof_file.name)
-                    shutil.copy2(vk_file, revert_commit_dir / vk_file.name)
-                    shutil.copy2(settings_file, revert_commit_dir / settings_file.name)
-                    
-                    zkp_copied = True
-                    console.print(f"[green]✓ ZKP files copied from parent[/green]\n")
-                else:
-                    console.print(f"[yellow]⚠ Parent ZKP files incomplete, will need ZKP generation[/yellow]\n")
-            except Exception as e:
-                console.print(f"[yellow]⚠ Failed to copy ZKP files: {e}[/yellow]\n")
-        else:
-            console.print(f"[yellow]⚠ Parent has no ZKP info, will need ZKP generation[/yellow]\n")
-        
         # Create commit.json for revert commit
-        console.print("[cyan]Step 4/4: Finalizing revert commit...[/cyan]")
+        console.print("[cyan]Step 3/3: Finalizing revert commit...[/cyan]")
         
         # Determine default message
         if not message:
@@ -255,7 +228,6 @@ def revert(
                 "hash": None  # Could compute hash if needed
             },
             "deltaParams": None,  # Revert commits are always checkpoints, no delta
-            "zkp": zkp_info if zkp_copied else None,
             "message": message,
             "commitType": "CHECKPOINT",
             "createdAt": None,
@@ -296,16 +268,8 @@ def revert(
         console.print(f"  [dim]Message: {message}[/dim]")
         console.print(f"  [dim]Metadata: {{'reverts': '{current_head_hash[:16]}...'}}[/dim]\n")
         
-        if not zkp_copied:
-            console.print("[yellow]Note: ZKP files were not available, you will need to regenerate them[/yellow]")
-            console.print("[yellow]before pushing this commit. Run 'flair zkp create' when ready.[/yellow]\n")
-        
         console.print("[dim]Next steps:[/dim]")
-        if zkp_copied:
-            console.print("  Run 'flair push' to upload the revert commit to remote")
-        else:
-            console.print("  Run 'flair zkp create' to generate proof")
-            console.print("  Then run 'flair push' to upload the revert commit to remote")
+        console.print("  Run 'flair push' to upload the revert commit to remote")
         
     except typer.Exit:
         raise

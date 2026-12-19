@@ -675,8 +675,8 @@ def create(
             if delta_params_info:
                 console.print(f"  Delta: {delta_params_info['file']}")
             console.print(f"\n[dim]Next steps:[/dim]")
-            console.print(f"  1. (Optional) Run 'flair zkp create' to generate zero-knowledge proof")
-            console.print(f"  2. Run 'flair push -m \"Your message\"' to push to repository")
+            console.print(f"  1. Run 'flair commit -m \"Your message\"' to finalize commit")
+            console.print(f"  2. Run 'flair push' to push to repository")
         else:
             raise typer.Exit(code=1)
     except Exception as e:

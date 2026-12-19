@@ -42,7 +42,7 @@ def _get_branch_cache_dir(branch_name: str) -> Path:
 
 
 def _save_artifacts_to_cache(branch_name: str):
-    """Save current params and zkml files to cache for a branch."""
+    """Save current params files to cache for a branch."""
     flair_dir = Path.cwd() / ".flair"
     branch_cache = _get_branch_cache_dir(branch_name)
     
@@ -53,48 +53,30 @@ def _save_artifacts_to_cache(branch_name: str):
             if file_path.is_file():
                 dest = branch_cache / file_path.name
                 shutil.copy2(file_path, dest)
-    
-    # ZKML files from .flair/.zkp
-    zkp_dir = flair_dir / ".zkp"
-    if zkp_dir.exists():
-        for file_path in zkp_dir.glob("zkml_*"):
-            if file_path.is_file():
-                dest = branch_cache / file_path.name
-                shutil.copy2(file_path, dest)
 
 
 def _restore_artifacts_from_cache(branch_name: str) -> bool:
-    """Restore params and zkml files from cache for a branch. Returns True if successful."""
+    """Restore params files from cache for a branch. Returns True if successful."""
     branch_cache = _get_branch_cache_dir(branch_name)
     flair_dir = Path.cwd() / ".flair"
     
     # Check if cache has any artifacts
-    if not list(branch_cache.glob("*")):
+    if not list(branch_cache.glob("params*")):
         return False
     
-    # Ensure directories exist
+    # Ensure directory exists
     params_dir = flair_dir / ".params"
-    zkp_dir = flair_dir / ".zkp"
     params_dir.mkdir(exist_ok=True)
-    zkp_dir.mkdir(exist_ok=True)
     
-    # Remove current artifacts from .flair/.params and .flair/.zkp
+    # Remove current artifacts from .flair/.params
     for file_path in params_dir.glob("params*"):
         if file_path.is_file():
             file_path.unlink()
     
-    for file_path in zkp_dir.glob("zkml_*"):
-        if file_path.is_file():
-            file_path.unlink()
-    
     # Restore cached artifacts
-    for cached_file in branch_cache.glob("*"):
+    for cached_file in branch_cache.glob("params*"):
         if cached_file.is_file():
-            if cached_file.name.startswith("params"):
-                dest = params_dir / cached_file.name
-            else:
-                dest = zkp_dir / cached_file.name
-            shutil.copy2(cached_file, dest)
+            shutil.copy2(cached_file, params_dir / cached_file.name)
     
     return True
 
@@ -143,11 +125,9 @@ def _download_branch_artifacts(repo_hash: str, branch_name: str):
         
         flair_dir = Path.cwd() / ".flair"
         params_dir = flair_dir / ".params"
-        zkp_dir = flair_dir / ".zkp"
         
-        # Ensure directories exist
+        # Ensure directory exists
         params_dir.mkdir(exist_ok=True)
-        zkp_dir.mkdir(exist_ok=True)
         
         # Download params to .flair/.params
         params = (latest_commit.get("params") or {}).get("ipfsObject")
@@ -156,16 +136,6 @@ def _download_branch_artifacts(repo_hash: str, branch_name: str):
             target = params_dir / f"params{ext if ext else ''}"
             console.print(f"[dim]Downloading params for {branch_name}...[/dim]")
             _download_file(params["uri"], target)
-        
-        # Download ZKML files to .flair/.zkp
-        zkml = (latest_commit.get("params") or {}).get("ZKMLProof") or {}
-        for key, label in [("proof", "zkml_proof"), ("settings", "zkml_settings"), ("verification_key", "zkml_verification_key")]:
-            obj = zkml.get(key)
-            if obj and obj.get("uri"):
-                ext = _ensure_ext(obj.get("extension") or "json")
-                target = zkp_dir / f"{label}{ext if ext else ''}"
-                console.print(f"[dim]Downloading {label.replace('_', ' ')} for {branch_name}...[/dim]")
-                _download_file(obj["uri"], target)
         
         return True
         
