@@ -821,13 +821,19 @@ The `flair push` command synchronizes local commits with the remote FlairHub rep
            (POST /api/repo/hash/{repoHash}/push/manifest)
            - Submits local commit list + target branch + optional staged baseModel descriptor
            - Validates Admin RBAC, empty-repo genesis rules, and mandatory base model upfront
-           - Receives missingCommits checklist + upload session tokens (+ baseModel upload/receipt token)
+           - Receives uploadMode ("direct_s3" | "proxy"), directUpload config, missingCommits, and tokens
                │
                ▼
-  Phase 3: Serial Upload of Missing Artifacts
-           - Reads binary payloads into memory buffers and closes file handles immediately
-           - Uploads staged Base Model via POST /push/basemodel-upload (if needsUpload == true)
-           - Uploads ZKP proofs (if missing) and parameter tensors (if missing)
+  Phase 3: Missing Artifact Upload
+           - direct_s3 (default when backend S3/R2 is enabled):
+             * Streams bytes directly from disk to presigned S3/R2 URLs (zero bytes through API server)
+             * Single presigned PUT (<= 100 MiB) or 16 MiB S3 Multipart (> 100 MiB) with SHA-256 / composite SHA-256
+             * Uses POST /push/uploads/{presign,parts,complete} for base_model, params, and zkml_* bundles
+             * Skips upload immediately on verified cross-repo deduplication hits
+             * Automatically refreshes expired multipart part URLs on HTTP 403 and never leaks FlairHub Bearer tokens to S3/R2
+           - proxy (legacy fallback when S3 is not configured):
+             * Uploads staged Base Model via POST /push/basemodel-upload
+             * Uploads ZKP proofs and parameter tensors via /commit/create/{zkml-upload,params-upload}
                │
                ▼
   Phase 4: Batch Finalization & Commit Hash Reconciliation
@@ -841,7 +847,8 @@ The `flair push` command synchronizes local commits with the remote FlairHub rep
 - **No Auto-Creation of Remote Repositories**: If the repository is not linked or does not exist on FlairHub, push halts immediately prompting you to link an existing repository with `flair remote add origin <repo_hash>`.
 - **Pre-flight Integrity Check**: The local Merkle tree (parent hashes and merge parentages) is verified locally before any network calls are made. Broken chains fail fast.
 - **Manifest Negotiation**: The backend identifies which commits and artifacts already exist (e.g., deduplicated weights or previously uploaded checkpoints) and returns pre-authorized upload tokens for only the missing artifacts.
-- **Closed-Handle Stream Uploads**: Binary payloads are read into memory buffers and file handles are closed immediately prior to HTTP transmission, preventing Windows file-locking collisions during folder renames.
+- **Direct-to-Storage Streaming Uploads (`uploadMode: "direct_s3"`)**: When FlairHub uses S3/R2, `flair push` streams model weights directly from disk to presigned object-storage URLs (single-PUT ≤ 100 MiB, 16 MiB multipart > 100 MiB up to 5 GB niche-model caps), verified by S3/R2 SHA-256 / composite SHA-256 checksums and promoted server-side via `CopyObject`. Set `FLAIR_UPLOAD_TIMEOUT` (default `300`s) to tune direct object-storage transfer timeouts.
+- **Closed-Handle Legacy Fallback**: When targeting a legacy Pinata-only backend (`uploadMode: "proxy"`), binary payloads are read into memory buffers and file handles are closed immediately prior to HTTP transmission, preventing Windows file-locking collisions during folder renames.
 - **Atomic Two-Phase Reconciliation**: The server generates authoritative SHA-256 commit hashes from canonical JSON. The CLI writes `.flair/pending_reconciliation.json` and atomically renames local commit directories from temporary UUIDs to authoritative SHA-256 digests. If interrupted, the rename automatically completes on the next command.
 
 ```bash
