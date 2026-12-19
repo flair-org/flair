@@ -588,11 +588,21 @@ Behavior:
 
 ## Zero-Knowledge Proofs (Optional: `flair-zkp`)
 
-Zero-Knowledge Proof (ZKP) generation and EZKL evaluation-proof commands have been extracted out of `flair-cli` into the standalone, optional `flair-zkp` package (see [ADR 0010](docs/adr/0010-extract-zkp-to-standalone-package.md)).
+Zero-Knowledge Proof (ZKP) support is provided as an **optional** standalone companion CLI, **`flair-zkp`** (see [ADR 0010](docs/adr/0010-extract-zkp-to-standalone-package.md)).
 
 The core Flair commit lifecycle is **4 steps** (`add` → `params create` → `commit` → `push`) and does **not** require `ezkl` or any ZKP proof. Integrity and authorship in the default workflow are provided by SHA-256 `paramHash`, hash-chained history, and **Commit Attestation** (`SSH` or `SESSION`).
 
-If you need private-weight inference or evaluation attestation, install and run `flair-zkp` separately and attach proofs post-commit via `flairhub-backend`'s optional proof attachment flow. Note that EZKL proofs attest to quantized circuit inference/evaluation only — they do **not** prove training data provenance, training execution, metric honesty, contributor identity, or (currently) cryptographic binding to `paramHash`.
+When you optionally need private-weight quantized inference or sampled evaluation attestation, install `flair-zkp` separately (requires Python 3.9–3.11 and `flair-cli`) and attach proofs post-commit to any of your own commits:
+
+```bash
+pip install flair-zkp
+flair-zkp commits
+flair-zkp create --model model.pt --commit <commit_hash>
+flair-zkp attach --commit <commit_hash>
+flair-zkp verify --commit <commit_hash> --remote
+```
+
+For full documentation on what ZKPs prove, their limitations, and how they complement Commit Attestation, see the `flair-zkp` README.
 
 ### Finalize commit with message
 Finalizes the commit by setting the message, computing architecture metadata, determining commit type (`CHECKPOINT` or `DELTA`), computing parameter deltas when valid, and cleaning up old storage.
