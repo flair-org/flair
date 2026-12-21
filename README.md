@@ -295,7 +295,7 @@ During offline initialization, Flair:
 - Generates a local client UUID v4 `repoHash` in `.flair/repo.json` with `remote: null`.
 - Generates a default branch UUID v4 `branchHash` for `main` in `.flair/branches.json`.
 - Points `.flair/HEAD` to `main` with genesis commit hash `_GENESIS_COMMIT_`.
-- Creates `.flairignore` and local directories used for parameters, ZKPs, and commits.
+- Creates `.flairignore` and local directories used for parameters and commits.
 
 #### Automatic base model detection
 
@@ -328,9 +328,6 @@ Use `flair clone` to download an existing Flair repository into a local director
 
 - `base_model.<ext>`
 - `params.<ext>`
-- `zkml_proof.json`
-- `zkml_settings.json`
-- `zkml_verification_key.json`
 
 ```bash
 flair clone <repo_hash>
@@ -339,7 +336,7 @@ flair clone <repo_hash> --branch main
 flair clone <repo_hash> --branch-hash main
 ## Cloning repository...
 ## ✓ Saved metadata to .flair/repo.json
-## ✓ Downloaded base_model, params, zkml_proof, zkml_settings, zkml_verification_key
+## ✓ Downloaded base_model, params
 ## Current branch: main
 ```
 
@@ -479,7 +476,6 @@ Commit structure:
    "architecture": "pytorch|tensorflow|onnx",
    "params": "parameters if a checkpoint commit",
    "deltaParams": "delta parameters if a delta commit",
-   "zkp": "zkps",
    "metrics": {
       "epochs": null,
       "learning_rate": null,
@@ -532,9 +528,8 @@ flair params create --model model.h5  # Specify TensorFlow model
 ##   Architecture hash: ab12cd34ef56...
 ## 
 ## Next steps:
-##   1. (Optional) Run 'flair zkp create' to generate zero-knowledge proof
-##   2. Run 'flair commit -m "Your message"' to finalize commit and compute delta
-##   3. Run 'flair push' to upload commit to repository
+##   1. Run 'flair commit -m "Your message"' to finalize commit and compute delta
+##   2. Run 'flair push' to upload commit to repository
 ```
 
 **Extraction details:**
@@ -736,12 +731,12 @@ The `flair push` command synchronizes local commits with the remote FlairHub rep
            - direct_s3 (default when backend S3/R2 is enabled):
              * Streams bytes directly from disk to presigned S3/R2 URLs (zero bytes through API server)
              * Single presigned PUT (<= 100 MiB) or 16 MiB S3 Multipart (> 100 MiB) with SHA-256 / composite SHA-256
-             * Uses POST /push/uploads/{presign,parts,complete} for base_model, params, and zkml_* bundles
+             * Uses POST /push/uploads/{presign,parts,complete} for base_model and params bundles
              * Skips upload immediately on verified cross-repo deduplication hits
              * Automatically refreshes expired multipart part URLs on HTTP 403 and never leaks FlairHub Bearer tokens to S3/R2
            - proxy (legacy fallback when S3 is not configured):
              * Uploads staged Base Model via POST /push/basemodel-upload
-             * Uploads ZKP proofs and parameter tensors via /commit/create/{zkml-upload,params-upload}
+             * Uploads parameter tensors via /commit/create/params-upload
                │
                ▼
   Phase 4: Batch Finalization & Commit Hash Reconciliation
@@ -766,7 +761,7 @@ flair push -u origin main
 `flair push` executes an atomic 4-phase synchronization workflow:
 1. **Manifest Negotiation (`POST /push/manifest`)**: Submits the local commit DAG, target branch, and lineage references (`parentBranchHash`). The backend evaluates existing remote commits, returns pre-authorized artifact upload tokens for missing commits, and maps already-known commits in `existingCommitHashMap`.
 2. **Terminal Handshake on Up-to-Date**: If the remote branch is already up-to-date (`upToDate: True` or no missing commits), the CLI immediately reconciles local commits against `existingCommitHashMap` and exits cleanly without uploading or calling finalize.
-3. **Serial Artifact Upload**: Uploads only missing parameters and ZKP proofs using the pre-authorized single-use upload tokens (`zkmlToken`, `initiateToken`, `sessionId`).
+3. **Serial Artifact Upload**: Uploads only missing parameters using the pre-authorized single-use upload tokens (`initiateToken`, `sessionId`).
 4. **Batch Envelope Finalization (`POST /push/finalize`)**: Submits batch commit envelopes (Ed25519-signed when a registered local SSH key is available, or session-attested otherwise) in a single atomic request, updating the remote branch HEAD.
 5. **Two-Phase Journaled Reconciliation**: Atomically renames local commit directories and updates reference metadata from temporary local UUIDs to authoritative SHA-256 digests using a crash-resilient write-ahead journal (`.flair/pending_reconciliation.json`).
 
@@ -807,7 +802,7 @@ It reports:
 - Current HEAD
 - Current local commit
 - Whether there is an unfinished local commit
-- Whether params / ZKP / message are present for the latest local commit
+- Whether params / message are present for the latest local commit
 - Number of unpushed commits
 
 ```bash
@@ -817,13 +812,12 @@ flair status
 ## Current local commit: z9y8x7w6...
 ## Unfinished local commit: yes
 ## Params: ✓
-## ZKP: ✗
 ## Message: ✗
 ## Unpushed commits: 2
 ```
 
 Notes:
-- `Unfinished local commit` is `yes` when the latest local commit is missing params, ZKP, message, or commit type.
+- `Unfinished local commit` is `yes` when the latest local commit is missing params, message, or commit type.
 - `Unpushed commits` counts complete local commits that are not yet part of the remote branch head.
 
 ## Merge Commits
@@ -1140,13 +1134,11 @@ flair revert
 ## Current HEAD: a1b2c3d4...
 ## Parent commit: z9y8x7w6...
 ## 
-## Step 1/4: Loading parent parameters...
+## Step 1/3: Loading parent parameters...
 ## ✓ Parent parameters loaded
-## Step 2/4: Creating revert commit...
+## Step 2/3: Creating revert commit...
 ## ✓ Revert commit directory created
-## Step 3/4: Copying ZKP files...
-## ✓ ZKP files copied from parent
-## Step 4/4: Finalizing revert commit...
+## Step 3/3: Finalizing revert commit...
 ## ✓ Commit finalized
 ## 
 ## ═══════════════════════════════════
@@ -1184,21 +1176,18 @@ flair revert HEAD
 3. Loads or reconstructs parent's full parameters
 4. Creates new commit directory with new UUID
 5. Saves parent's parameters as new commit's full parameters
-6. Copies ZKP files from parent (proof is same since parameters are same)
-7. Creates commit.json with type=CHECKPOINT and metadata.reverts field
-8. Updates `.flair/HEAD` to point to new revert commit
-9. Reports success and next steps
+6. Creates commit.json with type=CHECKPOINT and metadata.reverts field
+7. Updates `.flair/HEAD` to point to new revert commit
+8. Reports success and next steps
 
 **Error cases:**
 - No commits found (need at least genesis + one more)
 - HEAD is genesis commit (nothing to revert to)
 - Cannot determine parent commit
 - Failed to load or reconstruct parent parameters
-- ZKP files unavailable from parent (warning only, user can regenerate)
 
 **After reverting:**
 - New commit is stored locally and ready to push
-- If parent's ZKP files were not available, run `flair zkp create` first
 - Run `flair push` to upload the revert commit to remote
 - Original commits remain unchanged in history
 
@@ -1360,17 +1349,13 @@ Here is the complete overview of the `.flair` directory structure:
 			class_space.yaml     # The class space contract
 	.local_commits/          # Local commits directory
 		<uuid_or_sha256>/      # Client UUID offline; renamed to SHA-256 after push
-			commit.json          # Commit metadata (params, zkp, commitType, architectureHash, status)
+			commit.json          # Commit metadata (params, commitType, architectureHash, status)
 			params.pt|npz        # Extracted model weights (framework-dependent)
 			.delta_params/       # Delta parameters directory
 				delta.pt|npz       # Parameter differences from previous commit
-			proof.zlib           # Compressed ZK proof
-			verification_key.zlib  # Compressed VK
-			settings.zlib        # Compressed settings
 	.params/                 # Active parameter files for the current branch
-	.zkp/                    # Active ZKML proof and settings files for the current branch
 	.cache/                  # Per-branch cached artifacts (managed by checkout)
-		<branch_name>/         # Cached params/zkp files for that branch
+		<branch_name>/         # Cached params files for that branch
 ```
 
 The `.flair` directory manages local state, distinguishing between the active branch, cached branches, and the commit DAG.
@@ -1382,15 +1367,11 @@ The active branch you are currently working on has its files directly exposed in
 .flair/
 	.local_commits/          # Local commits directory for the current state
 		<uuid_or_sha256>/      # Directories (client UUID initially; server SHA-256 after push)
-			commit.json          # Commit metadata (params, zkp, commitType, architectureHash, status)
+			commit.json          # Commit metadata (params, commitType, architectureHash, status)
 			params.pt|npz        # Extracted model weights (framework-dependent)
 			.delta_params/       # Delta parameters directory
 				delta.pt|npz       # Parameter differences from previous commit
-			proof.zlib           # Compressed ZK proof
-			verification_key.zlib  # Compressed VK
-			settings.zlib        # Compressed settings
 	.params/                 # Active parameter files for the current branch
-	.zkp/                    # Active ZKML proof and settings files for the current branch
 	HEAD                     # Current branch pointer (name + branchHash)
 ```
 
@@ -1400,7 +1381,7 @@ When you switch to a different branch using `flair checkout`, the CLI intelligen
 ```bash
 .flair/
 	.cache/                  # Per-branch cached artifacts (managed by checkout)
-		<branch_name>/         # Backed up .params and .zkp files for that branch
+		<branch_name>/         # Backed up .params files for that branch
 ```
 *(Note: To save space, the CLI is designed to only keep the artifacts of the 4 most recently used branches in this `.cache` directory).*
 
@@ -1468,11 +1449,10 @@ flair init --name my-model --description "My ML model repo" --framework PyTorch
 # 2. Stage the founding Base Model locally (mandatory for the first commit; 100% offline)
 flair basemodel add model.pt
 
-# 3. Create local commits, extract parameters, stage metrics, and generate ZKP (all offline)
+# 3. Create local commits, extract parameters, and stage metrics (all offline)
 flair add
 flair params create --model model.pt --classes cat,dog,bird
 flair metrics set --epoch 1 --accuracy 0.91
-flair zkp create --model model.pt --input-dims "[1, 3, 224, 224]"
 flair commit -m "Initial model checkpoint"
 
 # 3. When ready to publish or share on FlairHub:
@@ -1487,16 +1467,14 @@ flair remote add origin <remote_repo_hash>
 # Executes local chain validation -> remote check -> manifest handshake -> serial upload -> SHA-256 DAG reconciliation
 flair push -u origin main
 
-# 5. Repeat add/params/metrics/zkp/commit for compatible sibling updates.
+# 5. Repeat add/params/metrics/commit for compatible sibling updates.
 # Sibling commits must share the same parent and compatible class space.
 flair add
 flair params create --model contributor_a.pt --classes cat,dog,bird
-flair zkp create --model contributor_a.pt
 flair commit -m "Contributor A update"
 
 flair add
 flair params create --model contributor_b.pt --classes cat,dog,bird
-flair zkp create --model contributor_b.pt
 flair commit -m "Contributor B update"
 
 # 6. Inspect mergeable commits and create a local FedAvg candidate
@@ -1507,7 +1485,6 @@ flair merge create --min-children 2 --strategy fedavg
 # 7. Formalize the merge candidate as a new checkpoint commit
 flair add
 flair params create --model .flair/.merge_candidates/<candidate_hash>/params.pt --classes cat,dog,bird
-flair zkp create --model .flair/.merge_candidates/<candidate_hash>/params.pt
 flair commit -m "FedAvg merge of contributor updates"
 flair push main
 
@@ -1525,7 +1502,6 @@ flair branch experimental
 flair checkout experimental
 flair add
 flair params create --model experimental.pt --classes cat,dog,bird
-flair zkp create --model experimental.pt
 flair commit -m "Experimental architecture"
 flair push
 ```
