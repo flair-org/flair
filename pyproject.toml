@@ -21,6 +21,7 @@ dependencies = [
 	"torch>=2.2,<3",
 	"cryptography>=43,<44",
 	"paramiko>=3.5,<4",
+	"zstandard>=0.22,<1",
 ]
 
 [project.scripts]
@@ -48,6 +49,7 @@ tensorflow = "^2.15"
 torch = "^2.2"
 cryptography = "^43.0"
 paramiko = "^3.5"
+zstandard = "^0.22"
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]

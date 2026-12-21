@@ -36,7 +36,8 @@ def test_scenario_a_linear_fedavg(
     def fake_download(url, target_path):
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"dummy_bytes")
+        store = getattr(backend, "artifact_store", {})
+        target.write_bytes(store.get(url, b"dummy_bytes"))
 
     with patch("flair_cli.cli.init.api_client.create_repo", side_effect=backend.create_repo), \
          patch("flair_cli.cli.basemodel.api_client.get_repo_by_hash", side_effect=backend.get_repo_by_hash), \
@@ -97,8 +98,8 @@ def test_scenario_a_linear_fedavg(
         local_commits_dir_b.mkdir(parents=True, exist_ok=True)
         for commit_dir in local_commits_dir_a.iterdir():
             target = local_commits_dir_b / commit_dir.name
-            if not target.exists() and commit_dir.is_dir():
-                shutil.copytree(commit_dir, target)
+            if commit_dir.is_dir():
+                shutil.copytree(commit_dir, target, dirs_exist_ok=True)
 
         # 6. ACTOR B: Local training, 5-step commit & push to main
         model_b_path = repo_b_dir / "model.pt"

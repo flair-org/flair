@@ -217,6 +217,25 @@ def revert(
         if not message:
             message = f"Revert {current_head_hash[:16]}"
         
+        from .utils.artifact_codec import (
+            ARTIFACT_ENCODING_FULL,
+            ARTIFACT_FORMAT_VERSION,
+            COMPRESSION_MODE_LOSSLESS,
+            DELTA_ENCODING_DENSE,
+            compress_artifact_file,
+            compute_file_sha256,
+        )
+        from .utils.canonical_tensor_hash import compute_reconstructed_param_hash, infer_parameter_dtype
+
+        parameter_dtype = infer_parameter_dtype(parent_params)
+        reconstructed_param_hash = compute_reconstructed_param_hash(parent_params)
+        compressed_meta = compress_artifact_file(
+            params_file,
+            revert_commit_dir,
+            artifact_encoding=ARTIFACT_ENCODING_FULL,
+            parameter_dtype=parameter_dtype,
+        )
+
         revert_commit_data = {
             "commitHash": revert_commit_hash,
             "architecture": framework,
@@ -225,11 +244,19 @@ def revert(
             "architectureChanged": parent_commit_data.get("architectureHash") not in (None, current_architecture_hash),
             "params": {
                 "file": params_filename,
-                "hash": None  # Could compute hash if needed
+                "hash": compute_file_sha256(params_file),
+                "compressed": compressed_meta,
             },
             "deltaParams": None,  # Revert commits are always checkpoints, no delta
             "message": message,
             "commitType": "CHECKPOINT",
+            "artifactEncoding": ARTIFACT_ENCODING_FULL,
+            "reconstructedParamHash": reconstructed_param_hash,
+            "codec": compressed_meta["codec"],
+            "compressionMode": COMPRESSION_MODE_LOSSLESS,
+            "deltaEncoding": DELTA_ENCODING_DENSE,
+            "artifactFormatVersion": ARTIFACT_FORMAT_VERSION,
+            "parameterDtype": parameter_dtype,
             "createdAt": None,
             "previousCommitHash": current_head_hash,
             "metadata": {

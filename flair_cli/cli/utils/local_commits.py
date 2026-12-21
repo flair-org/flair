@@ -107,23 +107,19 @@ def _get_all_local_commits() -> list[tuple[dict, Path]]:
 
 
 def _is_commit_complete(commit_data: dict, commit_dir: Path) -> bool:
-    """Check if a commit is complete (has params and finalized message)."""
-    # Check if message exists (finalized with flair commit -m)
+    """Check if a commit is complete (finalized message, commitType, and upload artifact present).
+
+    Per ADR 0011: validates the actual upload artifact (``deltaParams`` file for ``DELTA``
+    commits, compressed or raw ``params`` file for ``CHECKPOINT`` commits) so offline cleanup
+    of raw ``params.pt`` on older DELTA commits never blocks ``flair push``.
+    """
+    from .artifact_codec import select_upload_artifact
+
     if not commit_data.get("message"):
         return False
-    
-    # Check if commitType exists (set during finalization)
+
     if not commit_data.get("commitType"):
         return False
-    
-    # Check if params exist
-    params_info = commit_data.get("params")
-    if not params_info or not params_info.get("file"):
-        return False
-    
-    params_file = commit_dir / params_info["file"]
-    if not params_file.exists():
-        return False
-    
-    return True
+
+    return select_upload_artifact(commit_data, commit_dir) is not None
 

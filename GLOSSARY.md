@@ -38,13 +38,33 @@ _Avoid_: Temp file, pending upload, draft blob
 A server-signed proof confirming that a **Staged Upload** has been verified and bound to a **Storage Object**, required to finalize a **Push Session** or commit.
 _Avoid_: Upload ack, S3 confirmation, storage token
 
+**Shared Folder**:
+The separate federated-training staging area for transient training metrics and pickled models, strictly distinct from versioned **Checkpoint Commit** and **Delta Commit** storage.
+_Avoid_: Commit store, delta bucket, model history
+
 **Checkpoint Commit**:
-A commit storing a complete snapshot of all model parameters, serving as a boundary for reconstruction.
+A commit storing a complete snapshot of all model parameters, serving as a bounded reconstruction anchor created at genesis, architecture or class-space changes, merges, reverts, or when delta promotion thresholds are reached.
 _Avoid_: Full commit, snapshot commit, baseline
 
 **Delta Commit**:
-A commit recording only the mathematical difference between updated model weights and their parent commit.
-_Avoid_: Diff commit, incremental commit, gradient update
+A commit recording only the losslessly compressed mathematical difference between updated model weights and its parent commit, stored without a duplicate full parameter snapshot on FlairHub.
+_Avoid_: Diff commit, incremental commit, gradient update, checkpoint-direct delta
+
+**Artifact Encoding**:
+The mandatory payload classification distinguishing whether a commit's stored binary contains complete model weights (`FULL_PARAMETERS`) or a parent-chained update (`DELTA`), kept separate from `commitType`.
+_Avoid_: Commit type alias, legacy flag, unknown encoding
+
+**Artifact Hash**:
+The cryptographic digest of the exact uploaded parameter artifact bytes, verified by FlairHub for wire integrity without decompressing or understanding tensor formats.
+_Avoid_: Model hash, weight hash
+
+**Reconstructed State Hash**:
+The cryptographic digest of a commit's canonicalized, uncompressed full model parameter state, signed as a provenance assertion by the client and verified locally after reconstruction.
+_Avoid_: Param hash, file hash, upload digest
+
+**Artifact Codec**:
+The declared, versioned compression and encoding format describing how a parameter artifact must be decoded (lossless by default; any future lossy codec marks the commit approximate).
+_Avoid_: Zip format, compression flag
 
 **4-Step Commit Lifecycle**:
 The atomic sequence (`add` → `params create` → `commit` → `push`) required to stage, record, attest, and publish model weights. Zero-Knowledge Proof generation is not part of the core lifecycle.

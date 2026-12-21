@@ -17,6 +17,13 @@ class CanonicalPayloadTest(unittest.TestCase):
             commit_type="CHECKPOINT",
             message="initial commit",
             metrics={"accuracy": 0.99, "nested": {"b": 2, "a": 1}},
+            reconstructed_param_hash="recon-hash",
+            codec="zstd",
+            compression_mode="lossless",
+            delta_encoding="dense",
+            artifact_encoding="FULL_PARAMETERS",
+            artifact_format_version=1,
+            parameter_dtype="float32",
         )
 
         canonical_json = canonicalize_payload(payload)
@@ -28,6 +35,13 @@ class CanonicalPayloadTest(unittest.TestCase):
                 '"signedAt":"2026-07-07T12:00:00Z",'
                 '"paramsIpfsId":"params-cid",'
                 '"paramHash":"param-hash",'
+                '"reconstructedParamHash":"recon-hash",'
+                '"codec":"zstd",'
+                '"compressionMode":"lossless",'
+                '"deltaEncoding":"dense",'
+                '"artifactEncoding":"FULL_PARAMETERS",'
+                '"artifactFormatVersion":1,'
+                '"parameterDtype":"float32",'
                 '"previousCommitHash":"parent-hash",'
                 '"architecture":"pytorch",'
                 '"architectureHash":null,'
@@ -61,6 +75,13 @@ class CanonicalPayloadTest(unittest.TestCase):
                 '"signedAt":"2026-07-07T12:00:00Z",'
                 '"paramsIpfsId":"params-cid",'
                 '"paramHash":"param-hash",'
+                '"reconstructedParamHash":null,'
+                '"codec":null,'
+                '"compressionMode":null,'
+                '"deltaEncoding":null,'
+                '"artifactEncoding":null,'
+                '"artifactFormatVersion":null,'
+                '"parameterDtype":null,'
                 '"previousCommitHash":"parent-hash",'
                 '"architecture":"pytorch",'
                 '"architectureHash":null,'

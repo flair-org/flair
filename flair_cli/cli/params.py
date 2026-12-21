@@ -9,7 +9,7 @@ import json
 import hashlib
 
 from .utils.local_commits import _get_commit_by_hash, _get_head_info, _get_latest_local_commit
-from .utils.architecture import ArchitectureMismatch, compute_architecture_hash
+from .utils.architecture import compute_architecture_hash
 from .utils.param_io import _load_numpy_params as _shared_load_numpy_params
 from .utils.param_io import _load_pytorch_params as _shared_load_pytorch_params
 from .utils.class_space import (
@@ -218,129 +218,6 @@ def _get_previous_commit_params(previous_commit_hash: str) -> Path | None:
     return None
 
 
-def _compute_pytorch_delta(
-    current_path: Path,
-    previous_path: Path,
-    output_path: Path,
-    current_architecture_hash: str,
-    previous_architecture_hash: str | None,
-) -> bool:
-    """Compute delta between current and previous PyTorch parameters."""
-    try:
-        import torch
-
-        if previous_architecture_hash and current_architecture_hash != previous_architecture_hash:
-            raise ArchitectureMismatch("Architecture changed; delta computation is not allowed.")
-        
-        console.print(f"[dim]Computing PyTorch parameter delta...[/dim]")
-        
-        # Load both parameter sets
-        current_params = torch.load(current_path, map_location="cpu")
-        previous_params = torch.load(previous_path, map_location="cpu")
-        
-        # Compute delta
-        delta_params = {}
-        for key in current_params.keys():
-            if key in previous_params:
-                delta_params[key] = current_params[key] - previous_params[key]
-            else:
-                # New parameter, include as-is
-                delta_params[key] = current_params[key]
-        
-        # Save delta
-        torch.save(delta_params, output_path)
-        
-        size_mb = output_path.stat().st_size / (1024 * 1024)
-        console.print(f"[green]✓ PyTorch delta computed ({size_mb:.2f} MB)[/green]")
-        return True
-        
-    except Exception as e:
-        console.print(f"[yellow]Warning: Failed to compute PyTorch delta: {e}[/yellow]")
-        return False
-
-
-def _compute_tensorflow_delta(
-    current_path: Path,
-    previous_path: Path,
-    output_path: Path,
-    current_architecture_hash: str,
-    previous_architecture_hash: str | None,
-) -> bool:
-    """Compute delta between current and previous TensorFlow parameters."""
-    try:
-        import numpy as np
-
-        if previous_architecture_hash and current_architecture_hash != previous_architecture_hash:
-            raise ArchitectureMismatch("Architecture changed; delta computation is not allowed.")
-        
-        console.print(f"[dim]Computing TensorFlow parameter delta...[/dim]")
-        
-        # Load both parameter sets
-        current_params = np.load(current_path)
-        previous_params = np.load(previous_path)
-        
-        # Compute delta
-        delta_params = {}
-        for key in current_params.files:
-            if key in previous_params.files:
-                delta_params[key] = current_params[key] - previous_params[key]
-            else:
-                # New parameter, include as-is
-                delta_params[key] = current_params[key]
-        
-        # Save delta
-        np.savez(output_path, **delta_params)
-        
-        size_mb = output_path.stat().st_size / (1024 * 1024)
-        console.print(f"[green]✓ TensorFlow delta computed ({size_mb:.2f} MB)[/green]")
-        return True
-        
-    except Exception as e:
-        console.print(f"[yellow]Warning: Failed to compute TensorFlow delta: {e}[/yellow]")
-        return False
-
-
-def _compute_onnx_delta(
-    current_path: Path,
-    previous_path: Path,
-    output_path: Path,
-    current_architecture_hash: str,
-    previous_architecture_hash: str | None,
-) -> bool:
-    """Compute delta between current and previous ONNX parameters."""
-    try:
-        import numpy as np
-
-        if previous_architecture_hash and current_architecture_hash != previous_architecture_hash:
-            raise ArchitectureMismatch("Architecture changed; delta computation is not allowed.")
-        
-        console.print(f"[dim]Computing ONNX parameter delta...[/dim]")
-        
-        # Load both parameter sets
-        current_params = np.load(current_path)
-        previous_params = np.load(previous_path)
-        
-        # Compute delta
-        delta_params = {}
-        for key in current_params.files:
-            if key in previous_params.files:
-                delta_params[key] = current_params[key] - previous_params[key]
-            else:
-                # New parameter, include as-is
-                delta_params[key] = current_params[key]
-        
-        # Save delta
-        np.savez(output_path, **delta_params)
-        
-        size_mb = output_path.stat().st_size / (1024 * 1024)
-        console.print(f"[green]✓ ONNX delta computed ({size_mb:.2f} MB)[/green]")
-        return True
-        
-    except Exception as e:
-        console.print(f"[yellow]Warning: Failed to compute ONNX delta: {e}[/yellow]")
-        return False
-
-
 @app.command()
 def create(
     model: str = typer.Option(None, "--model", help="Path to model file"),
@@ -517,7 +394,9 @@ def create(
             success = _extract_onnx_weights(model_path, output_path)
         
         if success:
-            # Compute hash of params file and architecture signature.
+            # Compute hash of extracted raw params file and architecture signature.
+            # Note: per ADR 0011, delta computation, lossless compression, and checkpoint
+            # promotion are performed exclusively during 'flair commit -m'.
             params_hash = _compute_file_hash(output_path)
             current_params_data = _load_params_from_file(output_path, framework)
             if current_params_data is None:
@@ -529,14 +408,12 @@ def create(
                 metadata={"classSpace": class_space, "classSpaceHash": class_space_hash},
             )
 
-            # Compute delta parameters if there's a previous commit.
             head_info = _get_head_info()
             previous_commit_hash = head_info.get("previousCommit", "_GENESIS_COMMIT_") if head_info else "_GENESIS_COMMIT_"
             previous_architecture_hash = None
             architecture_changed = False
             previous_class_space_hash = None
             class_space_changed = False
-            delta_params_info = None
 
             if previous_commit_hash and previous_commit_hash != "_GENESIS_COMMIT_":
                 previous_class_space = None
@@ -576,69 +453,11 @@ def create(
                     console.print("[yellow]⚠ Architecture change detected: this commit will be finalized as a CHECKPOINT.[/yellow]")
                     console.print(f"[yellow]  Current architecture hash: {current_architecture_hash[:16]}...[/yellow]")
                     console.print(f"[yellow]  Previous architecture hash: {previous_architecture_hash[:16]}...[/yellow]")
-
-                console.print(f"\n[cyan]Computing delta from previous commit...[/cyan]")
-                console.print(f"[dim]Previous commit: {previous_commit_hash[:16]}...[/dim]")
-
-                previous_params_path = _get_previous_commit_params(previous_commit_hash)
-                if previous_params_path and not architecture_changed:
-                    delta_dir = commit_dir / ".delta_params"
-                    delta_dir.mkdir(exist_ok=True)
-
-                    if framework == "pytorch":
-                        delta_output_path = delta_dir / "delta.pt"
-                    else:
-                        delta_output_path = delta_dir / "delta.npz"
-
-                    try:
-                        if framework == "pytorch":
-                            delta_success = _compute_pytorch_delta(
-                                output_path,
-                                previous_params_path,
-                                delta_output_path,
-                                current_architecture_hash,
-                                previous_architecture_hash,
-                            )
-                        elif framework == "tensorflow":
-                            delta_success = _compute_tensorflow_delta(
-                                output_path,
-                                previous_params_path,
-                                delta_output_path,
-                                current_architecture_hash,
-                                previous_architecture_hash,
-                            )
-                        elif framework == "onnx":
-                            delta_success = _compute_onnx_delta(
-                                output_path,
-                                previous_params_path,
-                                delta_output_path,
-                                current_architecture_hash,
-                                previous_architecture_hash,
-                            )
-                        else:
-                            delta_success = False
-                    except ArchitectureMismatch:
-                        architecture_changed = True
-                        delta_success = False
-                        console.print("[yellow]⚠ Architecture mismatch detected while computing delta; skipping delta generation.[/yellow]")
-
-                    if delta_success:
-                        delta_hash = _compute_file_hash(delta_output_path)
-                        delta_params_info = {
-                            "file": delta_output_path.name,
-                            "hash": delta_hash,
-                            "previousCommitHash": previous_commit_hash
-                        }
-                        console.print(f"[dim]Delta file: {delta_output_path.name}[/dim]")
-                        console.print(f"[dim]Delta hash: {delta_hash[:16]}...[/dim]")
-                elif previous_params_path and architecture_changed:
-                    console.print("[yellow]⚠ Architecture changed; full checkpoint will be stored instead of a delta.[/yellow]")
-                else:
-                    console.print("[yellow]Warning: Previous commit params not found locally. Skipping delta computation.[/yellow]")
             else:
-                console.print("\n[dim]First commit (genesis) - no delta computed[/dim]")
+                console.print("\n[dim]First commit (genesis) - will be finalized as CHECKPOINT[/dim]")
 
-            # Update commit.json with params information.
+            # Update commit.json with raw params & architecture metadata.
+            # Delta calculation and lossless compression happen in 'flair commit -m'.
             commit_file = commit_dir / "commit.json"
             with open(commit_file, 'r') as f:
                 commit_data = json.load(f)
@@ -656,7 +475,7 @@ def create(
             commit_data["classSpaceHash"] = class_space_hash
             commit_data["previousClassSpaceHash"] = previous_class_space_hash
             commit_data["classSpaceChanged"] = class_space_changed
-            commit_data["deltaParams"] = delta_params_info
+            commit_data["deltaParams"] = None
 
             with open(commit_file, 'w') as f:
                 json.dump(commit_data, f, indent=2)
@@ -672,10 +491,8 @@ def create(
                 console.print(f"  Previous class-space hash: {previous_class_space_hash[:16]}...")
             if architecture_changed:
                 console.print("  [yellow]Architecture changed: commit will be finalized as CHECKPOINT[/yellow]")
-            if delta_params_info:
-                console.print(f"  Delta: {delta_params_info['file']}")
             console.print(f"\n[dim]Next steps:[/dim]")
-            console.print(f"  1. Run 'flair commit -m \"Your message\"' to finalize commit")
+            console.print(f"  1. Run 'flair commit -m \"Your message\"' to finalize commit (computes delta & compresses)")
             console.print(f"  2. Run 'flair push' to push to repository")
         else:
             raise typer.Exit(code=1)

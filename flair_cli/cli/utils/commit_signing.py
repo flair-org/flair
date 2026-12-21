@@ -45,9 +45,17 @@ def build_canonical_payload(
     message: str,
     metrics: Optional[Dict[str, Any]] = None,
     merged_parent_hashes: Optional[Sequence[str]] = None,
+    *,
+    reconstructed_param_hash: Optional[str] = None,
+    codec: Optional[str] = None,
+    compression_mode: Optional[str] = None,
+    delta_encoding: Optional[str] = None,
+    artifact_encoding: Optional[str] = None,
+    artifact_format_version: Optional[int] = None,
+    parameter_dtype: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Build canonical commit payload with deterministic field order.
+    Build canonical commit payload with deterministic field order (ADR 0011).
     Must match server-side CanonicalCommitPayload exactly.
     """
     sorted_merged = sorted(list(merged_parent_hashes)) if merged_parent_hashes else None
@@ -56,6 +64,13 @@ def build_canonical_payload(
         "signedAt": signed_at,
         "paramsIpfsId": params_ipfs_id,
         "paramHash": param_hash,
+        "reconstructedParamHash": reconstructed_param_hash,
+        "codec": codec,
+        "compressionMode": compression_mode,
+        "deltaEncoding": delta_encoding,
+        "artifactEncoding": artifact_encoding,
+        "artifactFormatVersion": artifact_format_version,
+        "parameterDtype": parameter_dtype,
         "previousCommitHash": previous_commit_hash,
         "architecture": architecture,
         "architectureHash": None,

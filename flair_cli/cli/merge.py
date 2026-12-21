@@ -37,8 +37,17 @@ def _is_merge_eligible_commit(commit_data: dict[str, Any], commit_dir: Path) -> 
     if not commit_data.get("message"):
         return False
 
-    if commit_data.get("commitType") in {"CHECKPOINT"}:
-        return False
+    if commit_data.get("commitType") == "CHECKPOINT":
+        # Merge checkpoints and architecture/class-space checkpoints are never merge candidates;
+        # ordinary contributor commits auto-promoted to CHECKPOINT by ADR 0011 remain eligible.
+        if (
+            commit_data.get("status") == "MERGER"
+            or bool(commit_data.get("mergedParentHashes"))
+            or bool(commit_data.get("architectureChanged"))
+            or bool(commit_data.get("classSpaceChanged"))
+            or commit_data.get("previousCommitHash") == "_GENESIS_COMMIT_"
+        ):
+            return False
 
     params_info = commit_data.get("params")
     if not isinstance(params_info, dict) or not params_info.get("file"):
@@ -52,7 +61,9 @@ def _find_last_merge_cursor(commits: list[tuple[dict[str, Any], Path]]) -> str:
     for commit_data, _ in reversed(commits):
         if commit_data.get("commitType") == "CHECKPOINT" and (commit_data.get("status") == "MERGER" or bool(commit_data.get("mergedParentHashes"))):
             return commit_data.get("commitHash") or "_GENESIS_COMMIT_"
-    for commit_data, _ in reversed(commits):
+    # Fall back to the earliest CHECKPOINT (genesis baseline) rather than a later
+    # ADR 0011 auto-promoted CHECKPOINT so subsequent contributor commits remain eligible.
+    for commit_data, _ in commits:
         if commit_data.get("commitType") == "CHECKPOINT":
             return commit_data.get("commitHash") or "_GENESIS_COMMIT_"
     return "_GENESIS_COMMIT_"
@@ -289,6 +300,25 @@ def create_merge_candidate(
         params_filename = "params.pt" if framework == "pytorch" else "params.npz"
         params_path = commit_dir / params_filename
         saved_params_name = _save_aggregated_params(framework, aggregated, params_path)
+        saved_params_path = commit_dir / saved_params_name
+
+        from .utils.artifact_codec import (
+            ARTIFACT_ENCODING_FULL,
+            ARTIFACT_FORMAT_VERSION,
+            COMPRESSION_MODE_LOSSLESS,
+            DELTA_ENCODING_DENSE,
+            compress_artifact_file,
+        )
+        from .utils.canonical_tensor_hash import compute_reconstructed_param_hash, infer_parameter_dtype
+
+        parameter_dtype = infer_parameter_dtype(aggregated)
+        reconstructed_param_hash = compute_reconstructed_param_hash(aggregated)
+        compressed_meta = compress_artifact_file(
+            saved_params_path,
+            commit_dir,
+            artifact_encoding=ARTIFACT_ENCODING_FULL,
+            parameter_dtype=parameter_dtype,
+        )
 
         class_space = target_group[0][0].get("classSpace")
         class_space_hash = target_group[0][0].get("classSpaceHash")
@@ -298,6 +328,13 @@ def create_merge_candidate(
             "commitHash": commit_hash,
             "architecture": framework,
             "commitType": "CHECKPOINT",
+            "artifactEncoding": ARTIFACT_ENCODING_FULL,
+            "reconstructedParamHash": reconstructed_param_hash,
+            "codec": compressed_meta["codec"],
+            "compressionMode": COMPRESSION_MODE_LOSSLESS,
+            "deltaEncoding": DELTA_ENCODING_DENSE,
+            "artifactFormatVersion": ARTIFACT_FORMAT_VERSION,
+            "parameterDtype": parameter_dtype,
             "status": "MERGER",
             "message": f"MERGE of {len(parent_hashes)} commits",
             "previousCommitHash": all_local_commits[-1][0].get("commitHash") if all_local_commits else target_parent,
@@ -312,6 +349,7 @@ def create_merge_candidate(
                 "file": saved_params_name,
                 "framework": framework,
                 "source": "local-fedavg",
+                "compressed": compressed_meta,
             },
             "deltaParams": None,
             "metrics": {

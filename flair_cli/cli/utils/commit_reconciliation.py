@@ -76,6 +76,14 @@ def apply_commit_hash_reconciliation(commit_hash_map: dict[str, str], branch_hea
                 if "mergedParentHashes" in cdata and isinstance(cdata["mergedParentHashes"], list):
                     cdata["mergedParentHashes"] = [commit_hash_map.get(m, m) for m in cdata["mergedParentHashes"]]
 
+                # Remap deltaParams.previousCommitHash if present (ADR 0011)
+                delta_info = cdata.get("deltaParams")
+                if isinstance(delta_info, dict):
+                    delta_prev = delta_info.get("previousCommitHash")
+                    if delta_prev in commit_hash_map:
+                        delta_info["previousCommitHash"] = commit_hash_map[delta_prev]
+                        cdata["deltaParams"] = delta_info
+
                 with open(commit_file, "w", encoding="utf-8") as f:
                     json.dump(cdata, f, indent=2)
             except Exception:

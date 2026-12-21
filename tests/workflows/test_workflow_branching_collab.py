@@ -38,7 +38,8 @@ def test_scenario_b_branching_collab(
     def fake_download(url, target_path):
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"dummy_bytes")
+        store = getattr(backend, "artifact_store", {})
+        target.write_bytes(store.get(url, b"dummy_bytes"))
 
     with patch("flair_cli.cli.init.api_client.create_repo", side_effect=backend.create_repo), \
          patch("flair_cli.cli.clone.api_client.clone_repository", side_effect=backend.clone_repository), \

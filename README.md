@@ -542,16 +542,16 @@ flair params create --model model.h5  # Specify TensorFlow model
 2. TensorFlow: Extracts weights as numpy arrays and saves as .npz
 3. ONNX: Extracts initializers and saves as .npz
 
-**Storage optimization (Advanced):**
-Full parameters are automatically managed by the `flair commit` command:
-- **Genesis commit (CHECKPOINT)**: Full parameters retained
-- **Matching architecture commits (DELTA)**: Delta computed and stored; cleanup deletes full params from older commits
-- **Changed architecture commits (CHECKPOINT)**: Full parameters stored automatically (delta is skipped)
-- **Latest 2 commits**: Always retain full parameters for reliable delta computation
-- **Older commits**: Only store deltas (~90-95% smaller than full params)
-- **Reconstruction**: If a previous commit's full params are deleted, they are automatically reconstructed from the nearest compatible CHECKPOINT by applying deltas serially
+**Storage optimization (ADR 0011):**
+Delta computation, lossless compression, and checkpoint promotion are performed exclusively by `flair commit`:
+- **Genesis commit (CHECKPOINT)**: Losslessly compressed full parameters (`artifactEncoding: FULL_PARAMETERS`)
+- **Matching architecture commits (DELTA)**: Parent-chained delta (`W_t - W_{t-1}`) losslessly compressed with `zstd` (falling back to `deflate` when `zstandard` is unavailable), uploaded delta-only (`artifactEncoding: DELTA`); raw `params.*` is cleaned from older local DELTA commits only after verifying the compressed delta artifact hash
+- **Automatic checkpoint promotion**: Promotes to `CHECKPOINT` on architecture/class-space change, explicit `flair commit --checkpoint`, `maxDeltaChainLength` (default `10`), or `deltaSizeRatioThreshold` (default `0.80` comparing compressed sizes)
+- **Dual-hash integrity**: `paramHash` verifies the exact uploaded compressed wire bytes; `reconstructedParamHash` (`CanonicalTensorStreamV1`) verifies reconstructed uncompressed weights
+- **Latest 2 commits**: Retain raw full parameters locally for fast delta computation
+- **Reconstruction**: `flair clone` and local reconstruction traverse back to the nearest `CHECKPOINT` and replay parent-chained deltas chronologically, verifying `paramHash` and `reconstructedParamHash`
 
-This strategy provides significant storage savings (95%+ for large commit histories) while maintaining data integrity.
+Actual lossless compression savings depend on update sparsity and tensor entropy; dense float32 updates will not achieve 90–95% reduction without opt-in lossy codecs (future work).
 
 **Note:** You cannot overwrite existing params. To create new params, run `flair add` to create a new commit first.
 

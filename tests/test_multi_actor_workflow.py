@@ -110,8 +110,37 @@ class MockFederatedBackend:
         return list(self.branches.values())
 
     def clone_repository(self, repo_hash):
-        latest_hash = self.branches["main"]["commits"][-1] if self.branches["main"]["commits"] else None
-        latest_commit_dict = {"commitHash": latest_hash, "params": {}} if latest_hash else None
+        branch_commits = self.branches["main"]["commits"]
+        latest_hash = branch_commits[-1] if branch_commits else None
+
+        def _commit_meta(chash):
+            rec = self.commits.get(chash, {})
+            if not isinstance(rec, dict):
+                rec = {}
+            url = rec.get("_artifactUrl")
+            ext = rec.get("_artifactExt") or ".pt.zz"
+            params_obj = {"ipfsObject": {"uri": url, "extension": ext}} if url else {}
+            return {
+                "commitHash": chash,
+                "message": rec.get("message") or f"Commit {chash[:8]}",
+                "previousCommitHash": rec.get("previousCommitHash") or "_GENESIS_COMMIT_",
+                "commitType": rec.get("commitType") or "CHECKPOINT",
+                "artifactEncoding": rec.get("artifactEncoding") or "FULL_PARAMETERS",
+                "codec": rec.get("codec"),
+                "compressionMode": rec.get("compressionMode"),
+                "deltaEncoding": rec.get("deltaEncoding"),
+                "artifactFormatVersion": rec.get("artifactFormatVersion"),
+                "parameterDtype": rec.get("parameterDtype"),
+                "paramHash": rec.get("paramHash"),
+                "reconstructedParamHash": rec.get("reconstructedParamHash"),
+                "architectureHash": rec.get("architectureHash"),
+                "classSpace": rec.get("classSpace"),
+                "classSpaceHash": rec.get("classSpaceHash"),
+                "params": params_obj,
+            }
+
+        latest_commit_dict = _commit_meta(latest_hash) if latest_hash else None
+        commit_chain = [_commit_meta(h) for h in branch_commits] if latest_hash else []
         return {
             "repo": {
                 "name": self.repo_name,
@@ -127,7 +156,8 @@ class MockFederatedBackend:
                     "hash": self.branches["main"]["branchHash"],
                     "branchHash": self.branches["main"]["branchHash"],
                     "isDefault": True,
-                    "latestCommit": latest_commit_dict
+                    "latestCommit": latest_commit_dict,
+                    "commitChain": commit_chain,
                 }
             ]
         }
@@ -190,7 +220,15 @@ class MockFederatedBackend:
             for env in envelopes:
                 lch = env.get("localCommitHash")
                 commit_hash = f"commit-hash-author-{len(self.commits) + 1}"
-                self.commits[commit_hash] = {**env, "commitHash": commit_hash, "localCommitHash": lch}
+                uploads = getattr(self, "_session_uploads", {})
+                up = uploads.get(env.get("sessionId"), {})
+                self.commits[commit_hash] = {
+                    **env,
+                    "commitHash": commit_hash,
+                    "localCommitHash": lch,
+                    "_artifactUrl": up.get("url"),
+                    "_artifactExt": up.get("ext"),
+                }
                 self.branches["main"]["commits"].append(commit_hash)
                 hash_map[lch] = commit_hash
             if json_body.get("baseModelReceiptToken"):
@@ -220,6 +258,20 @@ class MockFederatedBackend:
         elif "commit/create/zkml-upload" in str(url):
             resp.json.return_value = {"zkmlReceiptToken": "mock-zkml-receipt-token-111"}
         elif "commit/create/params-upload" in str(url):
+            data_fields = kwargs.get("data", {})
+            files_arg = kwargs.get("files", {})
+            sid = data_fields.get("sessionId")
+            p_tuple = files_arg.get("params") if isinstance(files_arg, dict) else None
+            if sid and p_tuple:
+                fname, fbytes = p_tuple[0], p_tuple[1]
+                art_url = f"https://mock-storage.flair/artifacts/{sid}/{fname}"
+                if not hasattr(self, "artifact_store"):
+                    self.artifact_store = {}
+                if not hasattr(self, "_session_uploads"):
+                    self._session_uploads = {}
+                self.artifact_store[art_url] = fbytes
+                ext = "".join(Path(fname).suffixes) or ".bin"
+                self._session_uploads[sid] = {"url": art_url, "ext": ext}
             resp.json.return_value = {
                 "paramsReceiptToken": "mock-params-receipt-token-222",
                 "paramsIpfsId": "QmMockParamsIpfsCid333"
@@ -277,7 +329,8 @@ def test_full_multi_actor_federated_lifecycle(
     def fake_download(url, target_path):
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"dummy_bytes")
+        store = getattr(backend, "artifact_store", {})
+        target.write_bytes(store.get(url, b"dummy_bytes"))
 
     with patch("flair_cli.cli.init.api_client.create_repo", side_effect=backend.create_repo), \
          patch("flair_cli.cli.basemodel.api_client.get_repo_by_hash", side_effect=backend.get_repo_by_hash), \
@@ -362,8 +415,8 @@ def test_full_multi_actor_federated_lifecycle(
         local_commits_dir_b.mkdir(parents=True, exist_ok=True)
         for commit_dir in local_commits_dir_a.iterdir():
             target = local_commits_dir_b / commit_dir.name
-            if not target.exists() and commit_dir.is_dir():
-                shutil.copytree(commit_dir, target)
+            if commit_dir.is_dir():
+                shutil.copytree(commit_dir, target, dirs_exist_ok=True)
 
         # =====================================================================
         # 6. ACTOR B: Train locally, 5-step commit & push to main

@@ -33,6 +33,11 @@ from .utils.commit_signing import (
     sign_canonical_payload,
 )
 from .utils.local_commits import _is_commit_complete
+from .utils.artifact_codec import (
+    compute_file_sha256,
+    get_artifact_metadata,
+    select_upload_artifact,
+)
 from .utils.basemodel_staging import (
     build_manifest_basemodel_descriptor,
     get_staged_basemodel,
@@ -100,8 +105,42 @@ def _get_remote_latest_commit(repo_hash: str, branch_hash: str) -> str | None:
         return None
 
 
+def _collect_protected_ancestors(commits_by_hash: dict[str, dict], retained_hashes: set[str]) -> set[str]:
+    """Return every commit hash required to reconstruct any commit in ``retained_hashes``."""
+    protected = set(retained_hashes)
+    stack = list(retained_hashes)
+    while stack:
+        current_hash = stack.pop()
+        cdata = commits_by_hash.get(current_hash)
+        if not cdata:
+            continue
+        # Stop traversing once a CHECKPOINT is protected (it is a reconstruction anchor).
+        if cdata.get("commitType") == "CHECKPOINT":
+            continue
+        parent_hash = cdata.get("previousCommitHash")
+        if parent_hash and parent_hash != "_GENESIS_COMMIT_" and parent_hash not in protected:
+            protected.add(parent_hash)
+            stack.append(parent_hash)
+    return protected
+
+
+def _looks_like_unpushed_uuid(name: str) -> bool:
+    import uuid as _uuid
+
+    try:
+        parsed = _uuid.UUID(name)
+        return str(parsed) == name.lower()
+    except ValueError:
+        return False
+
+
 def _garbage_collect_local_commits(retention_limit: int) -> int:
-    """Delete local commits older than the retention limit."""
+    """Delete old local commits past ``retention_limit`` using dependency-aware retention (ADR 0011).
+
+    Never deletes:
+    - unpushed local commits (UUID v4 directories), nor
+    - any CHECKPOINT or intermediate DELTA required to reconstruct a retained descendant.
+    """
     if retention_limit <= 0:
         return 0
 
@@ -110,13 +149,59 @@ def _garbage_collect_local_commits(retention_limit: int) -> int:
     if not local_commits_dir.exists():
         return 0
 
-    commit_dirs = sorted(local_commits_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-    if len(commit_dirs) <= retention_limit:
+    commit_dirs = sorted(
+        (p for p in local_commits_dir.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    total_count = len(commit_dirs)
+    if total_count >= retention_limit:
+        console.print(
+            f"[dim]Tip: You have {total_count} local commits (limit: {retention_limit}). "
+            "It would be safer to push to FlairHub — might save you a little local space ;)[/dim]"
+        )
+
+    if total_count <= retention_limit:
         return 0
 
-    to_delete = commit_dirs[retention_limit:]
+    commits_by_hash: dict[str, dict] = {}
+    dir_by_hash: dict[str, Path] = {}
+    for c_dir in commit_dirs:
+        c_file = c_dir / "commit.json"
+        if not c_file.exists():
+            continue
+        try:
+            with open(c_file, "r", encoding="utf-8") as f:
+                cdata = json.load(f)
+            chash = cdata.get("commitHash") or c_dir.name
+            commits_by_hash[chash] = cdata
+            dir_by_hash[chash] = c_dir
+        except Exception:
+            continue
+
+    # Retain the newest ``retention_limit`` commits AND every unpushed local UUID commit.
+    newest_hashes = {
+        (commits_by_hash[h].get("commitHash") or h)
+        for h in list(dir_by_hash.keys())[:retention_limit]
+    }
+    unpushed_hashes = {
+        chash for chash, c_dir in dir_by_hash.items() if _looks_like_unpushed_uuid(c_dir.name)
+    }
+    seed_retained = newest_hashes | unpushed_hashes
+    protected_hashes = _collect_protected_ancestors(commits_by_hash, seed_retained)
+
     deleted_count = 0
-    for commit_dir in to_delete:
+    for commit_dir in commit_dirs[retention_limit:]:
+        chash = commit_dir.name
+        c_file = commit_dir / "commit.json"
+        if c_file.exists():
+            try:
+                with open(c_file, "r", encoding="utf-8") as f:
+                    chash = json.load(f).get("commitHash") or commit_dir.name
+            except Exception:
+                pass
+        if chash in protected_hashes or _looks_like_unpushed_uuid(commit_dir.name):
+            continue
         try:
             shutil.rmtree(commit_dir)
             deleted_count += 1
@@ -222,11 +307,7 @@ def _get_remote_repo_info(repo_hash: str) -> dict | None:
 
 def _compute_param_hash(file_path: Path) -> str:
     """Compute SHA256 hash of params file."""
-    sha256 = hashlib.sha256()
-    with open(file_path, 'rb') as f:
-        for chunk in iter(lambda: f.read(8192), b''):
-            sha256.update(chunk)
-    return sha256.hexdigest()
+    return compute_file_sha256(file_path)
 
 
 def _resolve_optional_ssh_identity(client_factory=_client_with_auth):
@@ -427,6 +508,40 @@ def push(
 
         console.print("[cyan]Phase 1/4: Negotiating push manifest handshake...[/cyan]")
 
+        manifest_commits = []
+        for c_data, c_dir in commits_to_push:
+            selected = select_upload_artifact(c_data, c_dir)
+            art_path, art_meta = selected if selected is not None else (None, get_artifact_metadata(c_data))
+            manifest_commit_type = "CHECKPOINT" if c_data.get("commitType") in ("CHECKPOINT", "MERGE") else "DELTA"
+            manifest_commits.append(
+                {
+                    "localCommitHash": c_data.get("commitHash"),
+                    "previousCommitHash": c_data.get("previousCommitHash"),
+                    "parentCommitHashes": (
+                        sorted(c_data.get("mergedParentHashes"))
+                        if c_data.get("mergedParentHashes")
+                        else [c_data.get("previousCommitHash")] if c_data.get("previousCommitHash") else None
+                    ),
+                    "commitType": manifest_commit_type,
+                    "artifactEncoding": art_meta.get("artifactEncoding"),
+                    "message": c_data.get("message", ""),
+                    "timestamp": c_data.get("timestamp"),
+                    "paramHash": _compute_param_hash(art_path) if art_path is not None else None,
+                    "reconstructedParamHash": art_meta.get("reconstructedParamHash"),
+                    "codec": art_meta.get("codec"),
+                    "compressionMode": art_meta.get("compressionMode"),
+                    "deltaEncoding": art_meta.get("deltaEncoding"),
+                    "artifactFormatVersion": art_meta.get("artifactFormatVersion"),
+                    "parameterDtype": art_meta.get("parameterDtype"),
+                    "params": (
+                        c_data.get("deltaParams")
+                        if manifest_commit_type == "DELTA" and c_data.get("deltaParams")
+                        else c_data.get("params")
+                    ),
+                    "metrics": c_data.get("metrics"),
+                }
+            )
+
         manifest_payload = {
             "clientVersion": "1.0.0",
             "repoHash": repo_hash,
@@ -437,28 +552,7 @@ def push(
                 "description": f"Push to {target_branch_name}"
             },
             "remoteHeadCommitHash": remote_head_hash,
-            "commits": [
-                {
-                    "localCommitHash": c_data.get("commitHash"),
-                    "previousCommitHash": c_data.get("previousCommitHash"),
-                    "parentCommitHashes": (
-                        sorted(c_data.get("mergedParentHashes"))
-                        if c_data.get("mergedParentHashes")
-                        else [c_data.get("previousCommitHash")] if c_data.get("previousCommitHash") else None
-                    ),
-                    "commitType": "CHECKPOINT" if c_data.get("commitType") in ("CHECKPOINT", "MERGE") else "DELTA",
-                    "message": c_data.get("message", ""),
-                    "timestamp": c_data.get("timestamp"),
-                    "paramHash": (
-                        _compute_param_hash(c_dir / c_data["params"]["file"])
-                        if c_data.get("params") and (c_dir / c_data["params"]["file"]).exists()
-                        else None
-                    ),
-                    "params": c_data.get("params"),
-                    "metrics": c_data.get("metrics")
-                }
-                for c_data, c_dir in commits_to_push
-            ]
+            "commits": manifest_commits,
         }
         if basemodel_descriptor:
             manifest_payload["baseModel"] = basemodel_descriptor
@@ -620,11 +714,13 @@ def push(
             params_receipt_token = missing_item.get("paramsReceiptToken")
             params_ipfs_id = missing_item.get("paramsIpfsId")
 
-            params_info = c_data.get("params") or {}
-            params_file = c_dir / params_info.get("file", "params.pt")
-            if not params_file.exists():
-                console.print(f"[red]✗ Commit {idx}: Parameters file not found ({params_file})[/red]")
+            selected = select_upload_artifact(c_data, c_dir)
+            if selected is None:
+                console.print(
+                    f"[red]✗ Commit {idx}: Upload artifact not found for {commit_type} commit[/red]"
+                )
                 raise typer.Exit(code=1)
+            params_file, artifact_meta = selected
 
             param_hash = _compute_param_hash(params_file)
             if missing_item.get("needsParams") and not params_receipt_token:
@@ -638,7 +734,7 @@ def push(
                         presign_fn=api_client.push_upload_presign,
                         parts_fn=api_client.push_upload_parts,
                         complete_fn=api_client.push_upload_complete,
-                        file_extension=params_file.suffix.lower() or ".bin",
+                        file_extension="".join(params_file.suffixes).lower() or ".bin",
                         commit_session_id=session_id,
                         initiate_token=initiate_token,
                         expected_sha256=param_hash,
@@ -653,6 +749,13 @@ def push(
                             "sessionId": session_id,
                             "initiateToken": initiate_token,
                             "paramHash": param_hash,
+                            "artifactEncoding": artifact_meta.get("artifactEncoding") or "",
+                            "codec": artifact_meta.get("codec") or "",
+                            "compressionMode": artifact_meta.get("compressionMode") or "",
+                            "deltaEncoding": artifact_meta.get("deltaEncoding") or "",
+                            "artifactFormatVersion": str(artifact_meta.get("artifactFormatVersion") or ""),
+                            "parameterDtype": artifact_meta.get("parameterDtype") or "",
+                            "reconstructedParamHash": artifact_meta.get("reconstructedParamHash") or "",
                         }
                         r_params = client.post(
                             f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/params-upload",
@@ -673,7 +776,8 @@ def push(
                 "initiateToken": initiate_token,
                 "paramsReceiptToken": params_receipt_token,
                 "paramsIpfsId": params_ipfs_id or "",
-                "paramHash": param_hash
+                "paramHash": param_hash,
+                "artifactMeta": artifact_meta,
             }
 
         console.print("[green]✓ All missing artifacts uploaded successfully[/green]")
@@ -707,6 +811,7 @@ def push(
             else:
                 canonical_merged_parents = None
 
+            art_meta = receipts.get("artifactMeta") or get_artifact_metadata(c_data)
             canonical_payload = build_canonical_payload(
                 session_jti=session_jti,
                 signed_at=signed_at,
@@ -718,6 +823,13 @@ def push(
                 message=message,
                 metrics=commit_metrics,
                 merged_parent_hashes=canonical_merged_parents,
+                reconstructed_param_hash=art_meta.get("reconstructedParamHash"),
+                codec=art_meta.get("codec"),
+                compression_mode=art_meta.get("compressionMode"),
+                delta_encoding=art_meta.get("deltaEncoding"),
+                artifact_encoding=art_meta.get("artifactEncoding"),
+                artifact_format_version=art_meta.get("artifactFormatVersion"),
+                parameter_dtype=art_meta.get("parameterDtype"),
             )
 
             envelope = {
@@ -728,6 +840,13 @@ def push(
                 "signedAt": signed_at,
                 "message": message,
                 "paramHash": receipts["paramHash"],
+                "reconstructedParamHash": art_meta.get("reconstructedParamHash"),
+                "codec": art_meta.get("codec"),
+                "compressionMode": art_meta.get("compressionMode"),
+                "deltaEncoding": art_meta.get("deltaEncoding"),
+                "artifactEncoding": art_meta.get("artifactEncoding"),
+                "artifactFormatVersion": art_meta.get("artifactFormatVersion"),
+                "parameterDtype": art_meta.get("parameterDtype"),
                 "architecture": framework,
                 "metrics": commit_metrics,
                 "commitType": commit_type,
@@ -970,11 +1089,11 @@ def seqpush(
                     raise typer.Exit(code=2)
             
             console.print(f"[bold cyan]═══ [seqpush] Commit {idx}/{len(commits_to_push)} ═══[/bold cyan]")
-            params_info = commit_data.get("params")
-            params_file = commit_dir / (params_info["file"] if params_info else "params.pt")
-            if not params_file.exists():
-                console.print(f"[red]✗ Commit {idx}: Parameters file not found[/red]")
+            selected = select_upload_artifact(commit_data, commit_dir)
+            if selected is None:
+                console.print(f"[red]✗ Commit {idx}: Upload artifact not found[/red]")
                 raise typer.Exit(code=1)
+            params_file, art_meta = selected
 
             # Step 1: Initiate
             console.print("[cyan]Step 1/3: Initiating commit session...[/cyan]")
@@ -988,13 +1107,24 @@ def seqpush(
             session_id = init_data.get("sessionId")
             initiate_token = init_data.get("initiateToken")
 
-            # Step 2: Upload parameters
+            # Step 2: Upload parameters (compressed delta for DELTA, compressed full params for CHECKPOINT)
             console.print("[cyan]Step 2/3: Uploading parameters...[/cyan]")
             param_hash = _compute_param_hash(params_file)
             with _c_auth() as client:
                 with open(params_file, "rb") as pf:
                     files = {"params": (params_file.name, pf.read(), "application/octet-stream")}
-                data = {"sessionId": session_id, "initiateToken": initiate_token, "paramHash": param_hash}
+                data = {
+                    "sessionId": session_id,
+                    "initiateToken": initiate_token,
+                    "paramHash": param_hash,
+                    "artifactEncoding": art_meta.get("artifactEncoding") or "",
+                    "codec": art_meta.get("codec") or "",
+                    "compressionMode": art_meta.get("compressionMode") or "",
+                    "deltaEncoding": art_meta.get("deltaEncoding") or "",
+                    "artifactFormatVersion": str(art_meta.get("artifactFormatVersion") or ""),
+                    "parameterDtype": art_meta.get("parameterDtype") or "",
+                    "reconstructedParamHash": art_meta.get("reconstructedParamHash") or "",
+                }
                 response = client.post(f"{_base_url()}/api/repo/hash/{repo_hash}/branch/hash/{branch_hash}/commit/create/params-upload", files=files, data=data)
                 response.raise_for_status()
                 params_upload_data = response.json()
@@ -1018,6 +1148,13 @@ def seqpush(
                 message=message,
                 metrics=commit_metrics,
                 merged_parent_hashes=canonical_merged_parents,
+                reconstructed_param_hash=art_meta.get("reconstructedParamHash"),
+                codec=art_meta.get("codec"),
+                compression_mode=art_meta.get("compressionMode"),
+                delta_encoding=art_meta.get("deltaEncoding"),
+                artifact_encoding=art_meta.get("artifactEncoding"),
+                artifact_format_version=art_meta.get("artifactFormatVersion"),
+                parameter_dtype=art_meta.get("parameterDtype"),
             )
             finalize_payload = {
                 "sessionId": session_id,
@@ -1026,6 +1163,13 @@ def seqpush(
                 "signedAt": signed_at,
                 "message": message,
                 "paramHash": param_hash,
+                "reconstructedParamHash": art_meta.get("reconstructedParamHash"),
+                "codec": art_meta.get("codec"),
+                "compressionMode": art_meta.get("compressionMode"),
+                "deltaEncoding": art_meta.get("deltaEncoding"),
+                "artifactEncoding": art_meta.get("artifactEncoding"),
+                "artifactFormatVersion": art_meta.get("artifactFormatVersion"),
+                "parameterDtype": art_meta.get("parameterDtype"),
                 "architecture": framework,
                 "metrics": commit_metrics,
                 "commitType": commit_type,

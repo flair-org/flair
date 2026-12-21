@@ -75,10 +75,17 @@ def add(
             "commitHash": commit_hash,
             "architecture": repo_config.get("metadata", {}).get("framework") or repo_config.get("framework", "unknown"),
             "params": None,         # Will be filled by flair params create
-            "deltaParams": None,    # Will be filled by flair params create (if not genesis)
+            "deltaParams": None,    # Will be computed & compressed by flair commit (if DELTA)
             "metrics": None,        # Optional, filled using flair metrics command set
             "message": None,        # Will be filled by flair commit
             "commitType": None,     # Will be filled by flair commit (CHECKPOINT or DELTA)
+            "artifactEncoding": None,       # FULL_PARAMETERS or DELTA (set by flair commit)
+            "reconstructedParamHash": None, # CanonicalTensorStreamV1 SHA-256 (set by flair commit)
+            "codec": None,
+            "compressionMode": None,
+            "deltaEncoding": None,
+            "artifactFormatVersion": None,
+            "parameterDtype": None,
             "architectureHash": None,
             "previousArchitectureHash": None,
             "architectureChanged": False,
