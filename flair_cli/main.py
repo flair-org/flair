@@ -22,7 +22,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, eval_cmd, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
+from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, eval_cmd, audit_cmd, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
 
 app = typer.Typer(help="Flair - versioning Machine Learning models")
 console = Console()
@@ -37,6 +37,7 @@ app.add_typer(metrics.app, name="metrics", help="Stage and manage commit metrics
 app.add_typer(merge.app, name="merge", help="Create lineage-based merge candidates")
 app.add_typer(keys.app, name="keys", help="Manage trusted public keys and revocations")
 app.add_typer(eval_cmd.app, name="eval", help="Register, run, and verify reproducible model evaluations")
+app.add_typer(audit_cmd.app, name="audit", help="Export verifiable Audit Packs, logs, diffs, and inventory")
 
 # Mount top-level Git-like commands
 app.command(name="init", help="Initialize repository in current directory")(init.init)
