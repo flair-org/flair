@@ -42,6 +42,14 @@ _Avoid_: Upload ack, S3 confirmation, storage token
 The separate federated-training staging area for transient training metrics and pickled models, strictly distinct from versioned **Checkpoint Commit** and **Delta Commit** storage.
 _Avoid_: Commit store, delta bucket, model history
 
+**Staged Metrics**:
+The uncommitted evaluation and training metrics waiting to be embedded into the next **Checkpoint Commit** or **Delta Commit** and cleared once that commit is finalized. Distinct from transient **Shared Folder** metrics.
+_Avoid_: Run logs, telemetry dump, experiment history, pending stats
+
+**Metrics Exporter**:
+The standalone `flair-export` companion tool that validates and writes **Staged Metrics** into a **Local-First Workspace** from a training run without duplicating authentication, commit signing, or upload logic.
+_Avoid_: Metric SDK, second Flair client, experiment tracker, log scraper
+
 **Checkpoint Commit**:
 A commit storing a complete snapshot of all model parameters, serving as a bounded reconstruction anchor created at genesis, architecture or class-space changes, merges, reverts, or when delta promotion thresholds are reached.
 _Avoid_: Full commit, snapshot commit, baseline
@@ -125,6 +133,38 @@ _Avoid_: Remote commit hash, temporary hash
 **Authoritative Commit Hash**:
 The server-assigned SHA-256 identity of a commit after its attested metadata and stored parameter artifacts have been validated and persisted.
 _Avoid_: Local commit UUID, temporary commit hash
+
+**Chain Hash**:
+A client-computed cryptographic digest over a commit's immutable content and its parent commit's Chain Hash, enabling offline tamper detection independent of UUID-to-Authoritative Commit Hash reconciliation.
+_Avoid_: Local commit hash, merkle id, content id
+
+**Local Commit Signature**:
+An offline-verifiable Ed25519 signature created with an **SSH Auth Key** over a commit's **Chain Hash**, distinct from push-time **Commit Attestation** over the server-bound payload.
+_Avoid_: Draft signature, offline attestation, commit token
+
+**Evaluation Record**:
+An immutable, signed sidecar artifact binding a commit, a registered evaluator script hash, a dataset fingerprint, runtime environment metadata, computed metrics, and a trust tier without mutating the commit itself.
+_Avoid_: Inline eval, commit metric log, benchmark dump
+
+**Review Record**:
+An immutable, signed sidecar artifact recording an approval or rejection decision against a commit or branch by a repository participant holding an existing Flair role.
+_Avoid_: Commit approval field, sign-off flag, PR review
+
+**Evaluator**:
+A registered, immutable script and metric specification stored in the repository to compute model metrics deterministically from reconstructed weights and a local dataset path.
+_Avoid_: Benchmark script, test harness, metric hook
+
+**Dataset Fingerprint**:
+A manifest listing each dataset file's SHA-256 digest and a combined root hash, proving which dataset version was referenced without storing or proving the quality of the underlying data.
+_Avoid_: Dataset hash, data snapshot, data backup
+
+**Metric Trust Tier**:
+The provenance classification attached to every metric — `self-reported` (entered manually or exported), `evaluated-local` (computed by `flair eval` and unsigned or signed by the commit signer), or `evaluated-independent` (computed and signed by a different trusted identity than the commit signer).
+_Avoid_: Confidence level, verification badge, metric status
+
+**Audit Pack**:
+A deterministic, signed evidence bundle generated from a commit's lineage containing verification results, provenance, evaluation records, review records, structural change summaries, and an explicit limitations statement.
+_Avoid_: Compliance certificate, audit report, model dossier
 
 ## Security & Authentication
 

@@ -5,16 +5,19 @@ from typing import Callable
 
 
 def _load_pytorch_params(file_path: Path, warn: Callable[[str], None] | None = None):
-    """Load PyTorch parameters from file."""
+    """Load PyTorch parameters safely using ``weights_only=True`` (no arbitrary pickle execution)."""
     if file_path.suffix.lower() == ".npz":
         return _load_numpy_params(file_path, warn=warn)
     try:
         import torch
 
-        return torch.load(file_path, map_location="cpu")
+        return torch.load(file_path, map_location="cpu", weights_only=True)
     except Exception as e:
         if warn:
-            warn(f"Failed to load PyTorch params from {file_path}: {e}")
+            warn(
+                f"Failed to safely load PyTorch params from {file_path} (weights_only=True): {e}. "
+                "Unsafe pickle objects are rejected; save tensor state_dict artifacts only."
+            )
         return None
 
 

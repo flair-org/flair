@@ -22,7 +22,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, status as status_cmd, log as log_cmd, diff as diff_cmd
+from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
 
 app = typer.Typer(help="Flair - versioning Machine Learning models")
 console = Console()
@@ -35,6 +35,7 @@ app.add_typer(basemodel.app, name="basemodel", help="Manage base models")
 app.add_typer(params.app, name="params", help="Extract and create model parameters")
 app.add_typer(metrics.app, name="metrics", help="Stage and manage commit metrics")
 app.add_typer(merge.app, name="merge", help="Create lineage-based merge candidates")
+app.add_typer(keys.app, name="keys", help="Manage trusted public keys and revocations")
 
 # Mount top-level Git-like commands
 app.command(name="init", help="Initialize repository in current directory")(init.init)
@@ -49,6 +50,16 @@ app.command(name="revert", help="Revert to previous commit")(revert.revert)
 app.command(name="reset", help="Reset HEAD to previous local commit")(reset.reset)
 app.command(name="branch", help="List all branches or create a new branch")(branch.list_or_create_branch)
 app.command(name="checkout", help="Switch to a different branch with intelligent artifact caching")(branch.checkout)
+
+
+@app.command()
+def verify(
+    ref: Optional[str] = typer.Argument(None, help="Commit hash, prefix, branch, or HEAD (default: HEAD)"),
+    all_commits: bool = typer.Option(False, "--all", help="Verify all finalized local commits"),
+    remote: bool = typer.Option(False, "--remote", help="Compare local HEAD against FlairHub remote head"),
+):
+    """Verify hash-chain integrity, local signatures, and reconstructed model weights."""
+    verify_cmd.verify(ref=ref, all_commits=all_commits, remote=remote)
 
 
 @app.command()

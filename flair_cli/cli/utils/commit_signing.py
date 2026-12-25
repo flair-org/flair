@@ -198,9 +198,9 @@ def load_ssh_agent_identities() -> list[SSHAgentIdentity]:
 
     # Fallback to local default SSH key if agent has no keys or is unavailable
     from pathlib import Path
-    default_key = Path.home() / ".ssh" / "id_ed25519_flair"
-    if default_key.exists():
-        try:
+    try:
+        default_key = Path.home() / ".ssh" / "id_ed25519_flair"
+        if default_key.exists():
             local_key = LocalDiskSSHKey(default_key)
             public_blob = local_key.asbytes()
             public_key_openssh = _normalize_public_key_blob(public_blob)
@@ -214,8 +214,8 @@ def load_ssh_agent_identities() -> list[SSHAgentIdentity]:
                         fingerprint=fingerprint,
                     )
                 )
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     return identities
 

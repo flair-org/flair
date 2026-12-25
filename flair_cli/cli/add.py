@@ -95,6 +95,11 @@ def add(
             "classSpaceChanged": False,
             "mergeStrategy": None,
             "mergedParentHashes": None,
+            "mergedParentChainHashes": None,
+            "previousCommitChainHash": None,
+            "chainHash": None,
+            "localSignature": None,
+            "provenance": None,
             "createdAt": None
         }
         

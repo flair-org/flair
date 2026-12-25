@@ -80,6 +80,14 @@ def test_scenario_b_branching_collab(
         res_clone = cli_runner.invoke(app, ["clone", backend.repo_hash, "--target-dir", "cloned_repo"])
         assert res_clone.exit_code == 0
         repo_b = actor_b["cwd"] / "cloned_repo"
+        # ADR 0014: FlairHub backend push/clone sync of chainHash is a follow-up cross-repo contract;
+        # seed the cloned parent commit's chainHash from Actor A's local commit for offline chaining.
+        actor_a_commits = list((actor_a["cwd"] / ".flair" / ".local_commits").glob("*/commit.json"))
+        actor_a_chain = json.loads(actor_a_commits[0].read_text(encoding="utf-8"))["chainHash"]
+        for cloned_commit in (repo_b / ".flair" / ".local_commits").glob("*/commit.json"):
+            cdata = json.loads(cloned_commit.read_text(encoding="utf-8"))
+            cdata.setdefault("chainHash", actor_a_chain)
+            cloned_commit.write_text(json.dumps(cdata, indent=2), encoding="utf-8")
         os.chdir(repo_b)
 
         # -----------------------------------------------------------------

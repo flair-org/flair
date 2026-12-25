@@ -156,6 +156,8 @@ def test_revert_parent_commit(multi_actor_env, mock_backend, cli_runner):
         "commitType": "CHECKPOINT",
         "message": "Parent Good Commit",
         "previousCommitHash": "_GENESIS_COMMIT_",
+        "previousCommitChainHash": "_GENESIS_COMMIT_",
+        "chainHash": "parent-chain-hash-1111111111111111",
         "params": {"file": "params.pt"}
     }))
     (p_dir / "params.pt").write_bytes(b"good_params")
@@ -169,6 +171,8 @@ def test_revert_parent_commit(multi_actor_env, mock_backend, cli_runner):
         "commitType": "DELTA",
         "message": "Faulty Commit",
         "previousCommitHash": p_hash,
+        "previousCommitChainHash": "parent-chain-hash-1111111111111111",
+        "chainHash": "faulty-chain-hash-2222222222222222",
         "params": {"file": "params.pt"}
     }))
     (h_dir / "params.pt").write_bytes(b"faulty_params")

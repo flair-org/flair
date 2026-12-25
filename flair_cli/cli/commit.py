@@ -598,6 +598,21 @@ def finalize(
         if staged_metrics is not None:
             commit_data["metrics"] = staged_metrics
 
+        from .utils.chain_hash import stamp_commit_integrity
+
+        try:
+            commit_data, sig_warning = stamp_commit_integrity(
+                commit_data,
+                flair_dir,
+                previous_commit_hash=previous_commit_hash,
+            )
+        except RuntimeError as exc:
+            console.print(f"[red]✗ {exc}[/red]")
+            raise typer.Exit(code=1)
+
+        if sig_warning:
+            console.print(f"[yellow]⚠ {sig_warning}[/yellow]")
+
         commit_file = commit_dir / "commit.json"
         with open(commit_file, "w", encoding="utf-8") as f:
             json.dump(commit_data, f, indent=2)

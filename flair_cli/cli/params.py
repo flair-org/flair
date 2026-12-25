@@ -73,8 +73,19 @@ def _extract_pytorch_weights(model_path: Path, output_path: Path) -> bool:
         
         console.print(f"[dim]Loading PyTorch model from {model_path.name}...[/dim]")
         
-        # Load the model
-        checkpoint = torch.load(model_path, map_location="cpu")
+        # Load the model safely without arbitrary pickle execution
+        try:
+            checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
+        except Exception as exc:
+            console.print(
+                f"[red]Refused to load unsafe or invalid PyTorch model '{model_path.name}' "
+                f"(weights_only=True): {exc}[/red]"
+            )
+            console.print(
+                "[yellow]Fix: Save a tensor state_dict with torch.save(model.state_dict(), path) "
+                "instead of a pickled model object.[/yellow]"
+            )
+            return False
         
         # Extract state dict (could be direct state_dict or nested in checkpoint)
         if isinstance(checkpoint, dict):
