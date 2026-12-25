@@ -22,7 +22,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, eval_cmd, audit_cmd, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
+from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, eval_cmd, audit_cmd, review_cmd, tag_cmd, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
 
 app = typer.Typer(help="Flair - versioning Machine Learning models")
 console = Console()
@@ -38,6 +38,7 @@ app.add_typer(merge.app, name="merge", help="Create lineage-based merge candidat
 app.add_typer(keys.app, name="keys", help="Manage trusted public keys and revocations")
 app.add_typer(eval_cmd.app, name="eval", help="Register, run, and verify reproducible model evaluations")
 app.add_typer(audit_cmd.app, name="audit", help="Export verifiable Audit Packs, logs, diffs, and inventory")
+app.add_typer(review_cmd.app, name="review", help="Request, approve, reject, and list signed reviews")
 
 # Mount top-level Git-like commands
 app.command(name="init", help="Initialize repository in current directory")(init.init)
@@ -52,6 +53,7 @@ app.command(name="revert", help="Revert to previous commit")(revert.revert)
 app.command(name="reset", help="Reset HEAD to previous local commit")(reset.reset)
 app.command(name="branch", help="List all branches or create a new branch")(branch.list_or_create_branch)
 app.command(name="checkout", help="Switch to a different branch with intelligent artifact caching")(branch.checkout)
+app.command(name="tag", help="Create, list, move, or delete named release tags")(tag_cmd.tag)
 
 
 @app.command()

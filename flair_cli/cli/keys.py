@@ -114,6 +114,18 @@ def trust_key(
         console.print(f"[red]✗ Failed to trust key: {exc}[/red]")
         raise typer.Exit(code=1)
 
+    try:
+        from .utils.audit_log import append_audit_event
+
+        append_audit_event(
+            flair_dir,
+            "key.trust",
+            actor=label,
+            details={"fingerprint": entry["fingerprint"]},
+        )
+    except Exception:
+        pass
+
     console.print(f"[green]✓ Trusted key[/green] {entry['fingerprint']}")
     if entry.get("label"):
         console.print(f"  Label: {entry['label']}")
@@ -145,6 +157,22 @@ def revoke_trusted_key(
     except ValueError as exc:
         console.print(f"[red]✗ Failed to revoke key: {exc}[/red]")
         raise typer.Exit(code=1)
+
+    try:
+        from .utils.audit_log import append_audit_event
+
+        append_audit_event(
+            flair_dir,
+            "key.revoke",
+            details={
+                "fingerprint": entry["fingerprint"],
+                "revokedAt": entry["revokedAt"],
+                "compromised": bool(entry.get("compromised")),
+                "reason": entry.get("revocationReason"),
+            },
+        )
+    except Exception:
+        pass
 
     mode = "COMPROMISED (all signatures flagged)" if entry.get("compromised") else f"revoked at {entry['revokedAt']}"
     console.print(f"[yellow]✓ Key revoked:[/yellow] {entry['fingerprint']} — {mode}")

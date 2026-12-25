@@ -81,6 +81,12 @@ def log(
     printed = 0
     current_hash = start_hash
 
+    flair_dir = _get_flair_dir()
+    from .utils.eval_store import derive_trust_tier, load_all_eval_records
+    from .utils.governance_store import has_approved_review
+
+    all_evals = load_all_eval_records(flair_dir)
+
     while current_hash and current_hash != "_GENESIS_COMMIT_" and printed < limit:
         commit_result = _get_commit_by_hash(current_hash)
         if not commit_result:
@@ -91,7 +97,25 @@ def log(
         message = commit_data.get("message") or "(no message)"
         prefix = "* " if graph else ""
 
-        console.print(f"{prefix}{_short_hash(current_hash)} {message}")
+        badges: list[str] = []
+        if commit_data.get("localSignature"):
+            badges.append("signed")
+        c_chain = str(commit_data.get("chainHash") or "")
+        if c_chain:
+            tiers = set()
+            for ev in all_evals:
+                if ev.get("chainHash") == c_chain:
+                    tier, _ = derive_trust_tier(ev, commit_data, flair_dir)
+                    tiers.add(tier)
+            if "evaluated-independent" in tiers:
+                badges.append("evaluated-independent")
+            elif "evaluated-local" in tiers:
+                badges.append("evaluated-local")
+            if has_approved_review(flair_dir, c_chain):
+                badges.append("approved")
+        badge_str = f" [dim]\\[{' '.join(badges)}][/dim]" if badges else ""
+
+        console.print(f"{prefix}{_short_hash(current_hash)} {message}{badge_str}")
 
         printed += 1
         current_hash = commit_data.get("previousCommitHash")

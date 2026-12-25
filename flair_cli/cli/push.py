@@ -450,6 +450,19 @@ def push(
         # Phase 1: Push Manifest Handshake Negotiation
         # -------------------------------------------------------------
         flair_dir = _get_flair_dir()
+
+        # Pre-push integrity & advisory local policy gate (ADR 0014)
+        from .utils.governance_store import check_push_policy
+
+        try:
+            policy_ok, policy_reason = check_push_policy(flair_dir, commits_to_push, target_branch_name)
+        except ValueError as exc:
+            console.print(f"[red]✗ Policy error: {exc}[/red]")
+            raise typer.Exit(code=1)
+        if not policy_ok:
+            console.print(f"[red]✗ Push blocked by verification/policy check: {policy_reason}[/red]")
+            raise typer.Exit(code=1)
+
         staged_basemodel = get_staged_basemodel(flair_dir)
         basemodel_descriptor = build_manifest_basemodel_descriptor(flair_dir)
 
@@ -919,6 +932,22 @@ def push(
             deleted_count = _garbage_collect_local_commits(retention_limit)
             if deleted_count > 0:
                 console.print(f"[dim]Garbage collected {deleted_count} old local commit(s)[/dim]")
+
+        try:
+            from .utils.audit_log import append_audit_event
+
+            append_audit_event(
+                flair_dir,
+                "push.complete",
+                actor=wallet_address,
+                details={
+                    "branch": target_branch_name,
+                    "commitsPushed": len(envelopes),
+                    "head": new_branch_head,
+                },
+            )
+        except Exception:
+            pass
 
         # Summary
         console.print(f"[bold green]════════════════════════════════════════════════[/bold green]")

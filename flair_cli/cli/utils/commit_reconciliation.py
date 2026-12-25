@@ -116,11 +116,14 @@ def apply_commit_hash_reconciliation(commit_hash_map: dict[str, str], branch_hea
         except Exception:
             pass
 
-    # 2b. Refresh non-signed commitHash lookup pointers in eval sidecars (ADR 0014)
+    # 2b. Refresh non-signed commitHash lookup pointers in eval, review, and tag sidecars (ADR 0014)
     try:
         from .eval_store import reconcile_eval_record_pointers
+        from .governance_store import reconcile_review_record_pointers, reconcile_tag_pointers
 
         reconcile_eval_record_pointers(flair_dir, commit_hash_map)
+        reconcile_review_record_pointers(flair_dir, commit_hash_map)
+        reconcile_tag_pointers(flair_dir, commit_hash_map)
     except Exception:
         pass
 
