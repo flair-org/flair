@@ -116,6 +116,14 @@ def apply_commit_hash_reconciliation(commit_hash_map: dict[str, str], branch_hea
         except Exception:
             pass
 
+    # 2b. Refresh non-signed commitHash lookup pointers in eval sidecars (ADR 0014)
+    try:
+        from .eval_store import reconcile_eval_record_pointers
+
+        reconcile_eval_record_pointers(flair_dir, commit_hash_map)
+    except Exception:
+        pass
+
     # 3. Clean up journal file upon successful completion
     journal_path = get_journal_path()
     if journal_path.exists():
