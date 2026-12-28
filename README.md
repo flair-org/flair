@@ -82,6 +82,11 @@ pip install -e .
 - [Local Merging Architecture (Shared Folder)](#local-merging-architecture-shared-folder)
 - [Log Command](#log-command)
 - [Diff Command](#diff-command)
+- [Integrity, Signing, & Keys (`flair keys`, `flair verify`)](#integrity-signing--keys-flair-keys-flair-verify)
+- [Reproducible Evaluation (`flair eval`)](#reproducible-evaluation-flair-eval)
+- [Audit Packs & Event Log (`flair audit`)](#audit-packs--event-log-flair-audit)
+- [Governance: Reviews, Tags, & Policy (`flair review`, `flair tag`)](#governance-reviews-tags--policy-flair-review-flair-tag)
+- [Bisect (`flair bisect`)](#bisect-flair-bisect)
 - [Revert Commits](#revert-commits)
 - [Reset Commits](#reset-commits)
 - [Branch Functions](#branch-functions)
@@ -89,6 +94,8 @@ pip install -e .
    - [List all branches](#list-all-branches)
    - [Delete a branch](#delete-a-branch)
    - [Switch branches](#switch-branches)
+- [Branch-Weighted Merge (`flair merge branch`)](#branch-weighted-merge-flair-merge-branch)
+- [Known Limitations & Cross-Repo Follow-Ups](#known-limitations--cross-repo-follow-ups)
 - [Directory structure (CLI)](#directory-structure-cli)
 - [Complete Workflow Example](#complete-workflow-example)
 - [Validation Rules](#validation-rules)
@@ -819,6 +826,7 @@ flair status
 Notes:
 - `Unfinished local commit` is `yes` when the latest local commit is missing params, message, or commit type.
 - `Unpushed commits` counts complete local commits that are not yet part of the remote branch head.
+- Also displays `Signed: ✓/✗` and `Evaluated: ✓/✗` indicators for the latest local commit.
 
 ## Merge Commits
 
@@ -909,6 +917,7 @@ Notes:
 - `--graph` adds a simple graph-style prefix to each entry.
 - `--branch` targets a specific branch head when available.
 - `--limit` controls the maximum number of commits printed (default: 50).
+- Commits display inline trust and governance badges when present: `[signed]`, `[evaluated-local]` or `[evaluated-independent]`, and `[approved]`.
 
 ## Diff Command
 
@@ -1098,6 +1107,194 @@ Example interpretation:
 - A `small` update with high similarity (0.99+) → blend weight ~0.15
 - A `moderate` update with good similarity (0.95+) → blend weight ~0.18
 - A `large` update with lower similarity (< 0.9) → blend weight ~0.12
+
+## Integrity, Signing, & Keys (`flair keys`, `flair verify`)
+
+For the full design rationale, see [ADR 0014](docs/adr/0014-immutable-chain-hash-local-signatures-and-signed-sidecars.md) and [docs/eval-audit-spec.md](docs/eval-audit-spec.md).
+
+### Immutable `chainHash` & Offline `localSignature`
+
+- **`chainHash` (required, no legacy fallback):** Every finalized commit (`flair commit`, `flair merge create`, `flair merge branch`, `flair revert`) computes a deterministic SHA-256 `chainHash` over its canonical birth-time fields: `previousCommitChainHash`, `mergedParentChainHashes`, `paramHash` (wire artifact digest), `reconstructedParamHash`, `architectureHash`, `classSpaceHash`, `commitType`, `artifactEncoding`, `codec`, `compressionMode`, `deltaEncoding`, `artifactFormatVersion`, `parameterDtype`, `message`, `timestamp`, `metrics` (labeled `self-reported`), and optional `provenance`. Missing `chainHash` is a hard verification failure (exit code `1`).
+- **Separate from `commitHash`:** `commitHash` keeps ADR 0003's UUID v4 → server-assigned SHA-256 **Commit Hash Reconciliation** lifecycle. Post-commit sidecars (Evaluation Records, Review Records, and Tags) bind cryptographically to **`chainHash`** and keep `commitHash` only as a non-signed lookup pointer updated during reconciliation.
+- **`localSignature` (offline Ed25519):** Reuses your existing **SSH Auth Key** (`ssh-agent` or `~/.ssh/id_ed25519_flair`) with a domain-separated envelope (`flair-local-commit-v1`) over `chainHash`. Push-time `CanonicalCommitPayload` attestation (ADR 0009) remains unchanged. If no SSH key is loaded, `flair commit` warns and writes an unsigned commit — unless `.flair/policy.yaml` sets `require_signature: true`, in which case it fails closed.
+- **Safe PyTorch loading:** `flair_cli/cli/utils/param_io.py` and `flair params create` enforce `torch.load(..., weights_only=True)` by default and loudly reject unsafe pickle objects. Save model weights as a `state_dict` instead of pickled `nn.Module` objects.
+
+### `flair keys`
+
+Manages the repository public-key trust store in `.flair/keys/trust.json`. **Never creates or stores private keys inside `.flair/`.**
+
+```bash
+flair keys list                                        # Show trusted, revoked, and compromised keys
+flair keys export [--out key.pub] [--key-id <prefix>]  # Export loaded local Ed25519 public key
+flair keys trust alice.pub --label "Alice"             # Add OpenSSH ssh-ed25519 public key
+flair keys revoke <key-id> --reason "rotation"         # Signatures before revokedAt stay valid
+flair keys revoke <key-id> --reason "leak" --compromised  # Flags ALL signatures from this key invalid
+```
+
+Revoked keys cannot be re-trusted; register a fresh key instead. Every `trust` and `revoke` action is appended to the hash-chained `.flair/audit/log`.
+
+### `flair verify`
+
+Verifies `chainHash` integrity, parent and merged-parent chain continuity, `localSignature` against `.flair/keys/trust.json` (including revocation status), wire artifact SHA-256, and full checkpoint-chain reconstruction against `reconstructedParamHash`.
+
+```bash
+flair verify                   # Verify lineage of HEAD
+flair verify <commit|branch>   # Verify lineage of a specific ref
+flair verify --all             # Verify all finalized local commits
+flair verify --remote          # Also compare local HEAD against FlairHub remote branch head
+```
+
+Prints the first failing commit and exact reason. Exits `0` on success and `1` on any integrity, signature, missing `chainHash`, or reconstruction failure.
+
+---
+
+## Reproducible Evaluation (`flair eval`)
+
+`flair eval` computes metrics directly from reconstructed model weights and binds each result to a commit's `chainHash`, `reconstructedParamHash`, an immutable **Evaluator** script SHA-256, and a **Dataset Fingerprint**. Post-commit **Evaluation Records** are stored as immutable signed sidecars under `.flair/evals/results/<result-id>.json` — `commit.json` is never mutated.
+
+### Metric Trust Tiers
+
+Every metric carries one of three explicit tiers (displayed in logs, eval tables, and audit packs):
+
+- **`self-reported`**: Typed via `flair metrics set` or exported via `flair-export` (`commit.json` `metrics`).
+- **`evaluated-local`**: Produced by `flair eval`, unsigned or signed by the same key fingerprint as the commit's `localSignature`.
+- **`evaluated-independent`**: Produced and signed by a valid, trusted, unrevoked key fingerprint **different** from the commit signer's key fingerprint (for example via `flair eval verify --rerun` by another maintainer).
+
+### Subcommands
+
+An evaluator script exposes `evaluate(model_path, dataset_path, seed) -> dict[str, float]` and is registered once (never overwritten; changed evaluators take a new name).
+
+```bash
+# 1. Register an immutable evaluator script and dataset manifest root hash
+flair eval register --name holdout-v1 --script eval.py \
+  --dataset ./holdout --metric accuracy:higher --metric val_loss:lower --seed 42
+
+# 2. Run evaluation on a commit's reconstructed temp weights file with gates
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout \
+  --repeat 3 --tolerance 1e-6 --timeout 120 \
+  --compare main~1 --min accuracy=0.90 --max-regression accuracy=0.01
+
+# Proceed on dataset mismatch (records datasetStatus: "unverified-dataset")
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./other --allow-dataset-mismatch
+
+# 3. Verify statically or re-run locally (upgrades tier when signed by a distinct trusted key)
+flair eval verify HEAD --result-id <id>
+flair eval verify HEAD --rerun --dataset ./holdout --tolerance 1e-6
+
+# 4. Inspect stored results
+flair eval list [--commit <ref>]
+flair eval show <result-id>
+```
+
+### Exit Codes (`flair eval run`, offline command-specific)
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Evaluation completed and all gates passed |
+| `1` | Gate failed (`--min`, `--max`, or `--max-regression`) |
+| `2` | Evaluator crashed, timed out, returned invalid output, or failed script SHA-256 verification |
+| `3` | Dataset fingerprint mismatch |
+| `4` | Nondeterminism beyond `--tolerance` across `--repeat` runs |
+
+> **Security notice:** Evaluator sandboxing / container isolation is intentionally omitted in v1. `flair eval` verifies the registered script's SHA-256, loads PyTorch weights with `weights_only=True`, and supports an optional `--timeout`, **but executes evaluator scripts unsandboxed with your local user privileges**. Inspect any third-party evaluator before running it.
+
+---
+
+## Audit Packs & Event Log (`flair audit`)
+
+`flair audit` builds a deterministic, verifiable **Audit Pack** answering what a model version is, its lineage and signatures, provenance, evaluation history, governance records, and structural diffs (reusing `flair diff`).
+
+### Export an Audit Pack
+
+```bash
+flair audit HEAD --output ./audit-pack --format json,html
+flair audit v1.0 --output ./audit-pack --framework eu-ai-act --redact
+flair audit HEAD --output ./audit-pack --reproduce --dataset ./holdout
+flair audit HEAD --since 2026-01-01T00:00:00Z --until 2026-12-31T23:59:59Z
+```
+
+**Pack contents:**
+- `summary.html` — PASS/WARN/FAIL table per check with reasons (`--framework generic|eu-ai-act|rbi` only reorders headings as a checklist helper; it is **not** compliance certification).
+- `lineage.json`, `provenance.json`, `evals.json` (including regression flags), `reviews.json` (reviews and tags), `changes.json` (consecutive diffs from `flair diff`).
+- `limitations.md` — always included; states plainly what the pack does **not** prove (data quality, proof of training, truth of `self-reported` metrics, signer honesty, unsandboxed evaluator execution, and advisory-only local policy/trust files).
+- `manifest.json` — SHA-256 of every canonical file. Volatile fields (`exportedAt`, exporter Ed25519 signature) live exclusively in `manifest.sig`, so two clones of the same commit produce identical `manifest.json` hashes.
+- `--redact` — strips names, commit messages, review messages, and notes while preserving hashes, key fingerprints, timestamps, metrics, and trust tiers (recomputing hashes/signatures over stripped text requires the unredacted repository).
+
+**Formats in v1:** `json` and `html` only (no PDF library dependency; print `summary.html` to PDF in a browser if needed).
+
+**Exit codes:** `0` all checks passed, `1` verification failure (tamper, missing `chainHash`, hash mismatch, bad/revoked signature), `2` passed with warnings (e.g., only `self-reported` metrics or unsigned commits when policy allows).
+
+### Other Audit Subcommands
+
+```bash
+flair audit log [--since DATE] [--until DATE] [--out audit-log.json]  # Verify & export hash-chained .flair/audit/log
+flair audit diff <refA> <refB> [--json]                               # Release diff with evals & reviews between refs
+flair audit inventory [--root <dir>] [--json]                         # Scan local subdirectories containing .flair/
+```
+
+---
+
+## Governance: Reviews, Tags, & Policy (`flair review`, `flair tag`)
+
+Governance reuses **only** existing Flair repository roles (`owner` / `Admin` / `Contributor` from cached `.flair/repo.json`) — no additional role taxonomy is introduced.
+
+### `.flair/policy.yaml` (Advisory Local Rules)
+
+```yaml
+require_signature: true
+require_eval: false
+require_independent_eval: false
+allow_self_approval: false
+protected_branches:
+  - main
+protected_tags:
+  - production
+```
+
+`flair push` runs `chainHash`/`localSignature` verification and enforces `.flair/policy.yaml` rules locally before Phase 1. Note that local policy and trust files are **advisory** on a user's own machine until FlairHub enforces them server-side.
+
+### `flair review`
+
+Stores immutable signed **Review Record** sidecars under `.flair/reviews/<id>.json` bound to `chainHash` (domain `flair-review-record-v1`). Only `owner`/`Admin` may approve or reject, and self-approval is blocked unless `allow_self_approval: true`.
+
+```bash
+flair review request HEAD -m "Please validate candidate"
+flair review approve HEAD -m "Passed held-out checks" --eval <result-id>
+flair review reject HEAD -m "Regression on minority class"
+flair review list [--commit <ref>]
+```
+
+### `flair tag`
+
+Stores named release tags in `.flair/tags.json` bound to `chainHash` (optional Ed25519 signature domain `flair-tag-v1`). Protected tags require `owner`/`Admin` plus an `APPROVED` review; moving an existing tag requires `--force`. Every create, move, and delete is logged to `.flair/audit/log`.
+
+```bash
+flair tag v1.0 HEAD -m "Release candidate" --sign
+flair tag production HEAD --force --sign
+flair tag --list
+flair tag -d old-tag
+```
+
+---
+
+## Bisect (`flair bisect`)
+
+Non-destructive binary search for the first commit that breaks a metric or gate. Transient state lives in `.flair/.bisect.json`; midpoint weights are reconstructed into temporary files without moving `HEAD` or creating commits.
+
+```bash
+flair bisect start --good <good-ref> --bad <bad-ref>
+
+# Automated bisect using a registered evaluator
+flair bisect run --eval holdout-v1 --dataset ./holdout --min accuracy=0.90 [--max ...] [--timeout SEC]
+
+# Or manual bisect
+flair bisect good
+flair bisect bad
+
+flair bisect reset
+```
+
+---
 
 ## Revert Commits
 
@@ -1302,10 +1499,11 @@ flair reset --hard HEAD~1
 All local branch operations (`create`, `list`, `delete`, and local `checkout`) run completely offline and track state within `.flair/branches.json` without contacting the backend. New branches are automatically registered on FlairHub during `flair push`.
 
 ### Create a new branch
-Generates a local UUID v4 `branchHash` and registers the branch in `.flair/branches.json`:
+Generates a local UUID v4 `branchHash` and registers the branch in `.flair/branches.json` (optionally starting from any commit hash, prefix, tag, or branch):
 ```bash
-flair branch new-feature  # Create new branch from current HEAD
-## ✓ Branch 'new-feature' created from current
+flair branch new-feature            # Create new branch from current HEAD
+flair branch fix-v2 <commit-or-tag> # Create new branch from a historical commit or tag
+## ✓ Branch 'new-feature' created
 ```
 
 ### List all branches
@@ -1334,6 +1532,30 @@ flair checkout feature --no-cache # Force fresh download from API
 ## ✓ Switched to branch 'feature'
 ```
 
+## Branch-Weighted Merge (`flair merge branch`)
+
+Existing `flair merge create` and `flair merge list` perform sibling-commit FedAvg unchanged. To linearly blend two **diverged branches** by explicit scalar weights, use the `flair merge branch` subcommand:
+
+```bash
+flair merge branch partner-exp --weights main:0.7,partner-exp:0.3 --dry-run
+flair merge branch partner-exp --weights main:0.7,partner-exp:0.3 -m "Blend partner-exp into main"
+flair merge branch partner-exp   # Defaults to equal 0.5 / 0.5 weights
+```
+
+- Verifies matching `architectureHash`, `classSpaceHash`, parameter keys, and tensor shapes.
+- Accumulates floating-point tensors in `float32` and preserves non-floating buffers from the primary branch with a warning.
+- Writes a signed `CHECKPOINT` commit (`status: "MERGER"`, `mergedParentHashes`, `metadata.mergeStrategy: "weighted-branch"`), logs `merge.branch` to `.flair/audit/log`, and prompts you to run `flair eval run`.
+
+> **Important caveats:** Linear weight averaging can fail badly across diverged loss basins, permutation/symmetry mismatches, and BatchNorm running statistics (`running_mean`/`running_var`). Passing compatibility checks does **not** prove the merged model is accurate or calibrated. Read the complete guide and drawbacks in [docs/branch-weighted-merge.md](docs/branch-weighted-merge.md).
+
+## Known Limitations & Cross-Repo Follow-Ups
+
+- **Unsandboxed evaluators:** `flair eval` and `flair bisect run` execute evaluator scripts directly on the host with caller privileges (SHA-256 checked, optional `--timeout`). No container/OS sandbox is included in v1.
+- **Advisory local governance:** `.flair/policy.yaml` and `.flair/keys/trust.json` are enforced locally; `.flair/audit/log` provides hash-chained tamper detection, not remote server authority.
+- **Remote `chainHash` sync (follow-up):** `flair_cli/cli/push.py` intentionally does not alter the live FlairHub push payload yet. Against a real remote server, multi-actor `clone` → `commit` requires the follow-up `flairhub-backend` change to persist and return `chainHash` / `previousCommitChainHash` (otherwise committing on top of a cloned commit without `chainHash` fails loudly under the no-legacy rule).
+- **Local branch tip sync on `commit`:** `flair commit` updates `.flair/HEAD` without updating `.flair/branches.json[currentBranch].latestCommitHash`; `flair merge branch` resolves the active branch from `HEAD` and other branches from `.flair/branches.json`.
+- **Later-phase commands (not yet implemented):** `flair data fingerprint`, `flair env capture`, `flair bundle`, `flair prune`, `flair doctor`, `flair import`, and `flair usage` remain planned follow-ups in [docs/eval-audit-spec.md](docs/eval-audit-spec.md).
+
 ## Directory structure (CLI)
 
 Here is the complete overview of the `.flair` directory structure:
@@ -1344,6 +1566,19 @@ Here is the complete overview of the `.flair` directory structure:
 	HEAD                     # Current branch pointer (name + branchHash + latest commit)
 	branches.json            # Local branch registry (offline and tracking)
 	pending_reconciliation.json # Temporary write-ahead journal during push commit renaming
+	policy.yaml              # Optional advisory local governance rules (require_signature, protected branches/tags)
+	tags.json                # Named release tags bound to chainHash
+	.bisect.json             # Transient state during 'flair bisect' (removed by 'flair bisect reset')
+	keys/
+		trust.json             # Trusted & revoked Ed25519 SSH public keys (never private keys)
+	evals/
+		<name>.json            # Immutable registered evaluator metadata & dataset fingerprint
+		scripts/<name>.py      # Verbatim copy of registered evaluator script
+		results/<id>.json      # Immutable signed Evaluation Record sidecars (bound to chainHash)
+	reviews/
+		<id>.json              # Immutable signed Review Record sidecars (bound to chainHash)
+	audit/
+		log                    # Append-only hash-chained JSONL repository event log
 	class_space/             # Class space contracts defined per branch
 		<branch_name>/         # Branch specific folder
 			class_space.yaml     # The class space contract
@@ -1430,8 +1665,12 @@ The `HEAD` file contains the following metadata about the repository state:
 
 ### `commit.json` Structure
 
-The `commit.json` metadata file includes architecture-aware fields:
+The `commit.json` metadata file includes architecture-aware and integrity fields:
 - `commitHash`: Temporary UUID v4 offline; overwritten with authoritative SHA-256 upon `flair push`
+- `chainHash`: Required deterministic SHA-256 over immutable birth-time fields (no legacy fallback)
+- `previousCommitChainHash` / `mergedParentChainHashes`: Hash-chain parent links
+- `localSignature`: Optional offline Ed25519 signature over `chainHash` (`flair-local-commit-v1`)
+- `provenance`: Optional training-code commit, environment, seed, hyperparameters, and dataset fingerprints
 - `commitType`: `"CHECKPOINT"` or `"DELTA"`
 - `architectureHash`: `...`
 - `previousArchitectureHash`: `...` or `null`
