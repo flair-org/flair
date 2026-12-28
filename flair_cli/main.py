@@ -22,7 +22,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, eval_cmd, audit_cmd, review_cmd, tag_cmd, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
+from flair_cli.cli import auth, config, init, clone, remote, basemodel, branch, add, push, seqpush, pull, params, new, commit, revert, reset, metrics, merge, keys, eval_cmd, audit_cmd, review_cmd, tag_cmd, bisect_cmd, verify as verify_cmd, status as status_cmd, log as log_cmd, diff as diff_cmd
 
 app = typer.Typer(help="Flair - versioning Machine Learning models")
 console = Console()
@@ -39,6 +39,7 @@ app.add_typer(keys.app, name="keys", help="Manage trusted public keys and revoca
 app.add_typer(eval_cmd.app, name="eval", help="Register, run, and verify reproducible model evaluations")
 app.add_typer(audit_cmd.app, name="audit", help="Export verifiable Audit Packs, logs, diffs, and inventory")
 app.add_typer(review_cmd.app, name="review", help="Request, approve, reject, and list signed reviews")
+app.add_typer(bisect_cmd.app, name="bisect", help="Binary-search commit history (non-destructive)")
 
 # Mount top-level Git-like commands
 app.command(name="init", help="Initialize repository in current directory")(init.init)

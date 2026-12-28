@@ -202,15 +202,17 @@ def _update_branches_cache(branches: list[dict]):
 @app.command(name="branch")
 def list_or_create_branch(
     branch_name: str = typer.Argument(None, help="Branch name to create"),
+    start_point: str = typer.Argument(None, help="Optional commit hash, prefix, tag, or branch to start from"),
     delete: str = typer.Option(None, "-d", "--delete", help="Delete specified branch"),
     description: str = typer.Option(None, help="Branch description")
 ):
     """List all branches or create a new branch locally.
     
     Examples:
-      flair branch              # List all branches
-      flair branch new-feature  # Create new branch locally from current
-      flair branch -d old-branch  # Delete a local branch
+      flair branch                    # List all branches
+      flair branch new-feature        # Create new branch locally from current
+      flair branch fix-v2 <commit>    # Create new branch from a specific commit or tag
+      flair branch -d old-branch      # Delete a local branch
     """
     repo = _get_current_repo()
     if not repo:
@@ -248,17 +250,32 @@ def list_or_create_branch(
             console.print(f"[red]Branch '{branch_name}' already exists.[/red]")
             raise typer.Exit(code=1)
         
+        start_commit_hash = None
+        if start_point:
+            from .audit_cmd import _resolve_ref_including_tags
+
+            flair_dir = Path.cwd() / ".flair"
+            resolved = _resolve_ref_including_tags(start_point, flair_dir)
+            if not resolved:
+                console.print(f"[red]Start commit/tag/branch '{start_point}' not found locally.[/red]")
+                raise typer.Exit(code=1)
+            start_commit_hash = str(resolved[0]["commitHash"])
+        elif current_branch:
+            start_commit_hash = current_branch.get("latestCommitHash") or current_branch.get("previousCommit")
+
         branch_uuid = str(uuid.uuid4())
         new_branch = {
             "name": branch_name,
             "branchHash": branch_uuid,
             "parentBranchHash": current_branch.get("branchHash"),
+            "latestCommitHash": start_commit_hash,
             "description": description or f"Branch {branch_name}",
             "createdAt": datetime.now(timezone.utc).isoformat()
         }
         branches.append(new_branch)
         _update_branches_cache(branches)
-        console.print(f"✓ Branch '{branch_name}' created", style="green")
+        suffix = f" at {start_commit_hash[:12]}..." if start_commit_hash else ""
+        console.print(f"✓ Branch '{branch_name}' created{suffix}", style="green")
         return
     
     # List branches (default behavior)

@@ -457,3 +457,285 @@ def list_mergeable_commits(
     except Exception as e:
         console.print(f"[red]✗ Failed to list mergeable commits: {e}[/red]")
         raise typer.Exit(code=1)
+
+
+def _parse_branch_weights(raw: str | None, current_branch: str, target_branch: str) -> dict[str, float]:
+    """Parse ``a:0.7,b:0.3`` into strictly positive finite weights."""
+    import math
+
+    if not raw:
+        return {current_branch: 0.5, target_branch: 0.5}
+
+    weights: dict[str, float] = {}
+    for pair in raw.split(","):
+        item = pair.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"Invalid weight spec '{item}'. Expected '<branch>:<weight>'.")
+        bname, wraw = item.split(":", 1)
+        bname = bname.strip()
+        if not bname:
+            raise ValueError(f"Branch name cannot be empty in '{item}'.")
+        if bname in weights:
+            raise ValueError(f"Duplicate branch '{bname}' in --weights.")
+        try:
+            w = float(wraw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid numeric weight '{wraw}' for branch '{bname}'.") from exc
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"Weight for branch '{bname}' must be a finite number > 0.")
+        weights[bname] = w
+
+    if current_branch not in weights or target_branch not in weights:
+        raise ValueError(f"--weights must include both '{current_branch}' and '{target_branch}'.")
+    return weights
+
+
+def _resolve_branch_tip(flair_dir: Path, branch_name: str) -> tuple[dict[str, Any], Path]:
+    from .utils.local_commits import _get_commit_by_hash, _get_head_info
+
+    head = _get_head_info() or {}
+    if head.get("currentBranch") == branch_name:
+        h = head.get("latestCommitHash") or head.get("previousCommit")
+        if h:
+            res = _get_commit_by_hash(str(h))
+            if res:
+                return res
+
+    branches_file = flair_dir / "branches.json"
+    if branches_file.exists():
+        branches = json.loads(branches_file.read_text(encoding="utf-8"))
+        for b in branches:
+            if b.get("name") == branch_name:
+                latest = b.get("latestCommit") or {}
+                h = latest.get("commitHash") or b.get("latestCommitHash")
+                if h:
+                    res = _get_commit_by_hash(str(h))
+                    if res:
+                        return res
+    raise FileNotFoundError(f"Could not resolve local tip commit for branch '{branch_name}'.")
+
+
+def _weighted_average_tensors(
+    models: list[dict[str, "np.ndarray"]],
+    norm_weights: list[float],
+) -> tuple[dict[str, "np.ndarray"], list[str]]:
+    """Accumulate floating tensors in float32; keep primary branch values for non-float buffers."""
+    import numpy as np
+
+    keys = list(models[0].keys())
+    merged: dict[str, np.ndarray] = {}
+    kept_buffers: list[str] = []
+
+    for key in keys:
+        first = models[0][key]
+        if np.issubdtype(first.dtype, np.floating):
+            acc = np.zeros_like(first, dtype=np.float32)
+            for model, w in zip(models, norm_weights):
+                acc += model[key].astype(np.float32) * np.float32(w)
+            merged[key] = acc.astype(first.dtype)
+        else:
+            merged[key] = first.copy()
+            kept_buffers.append(key)
+
+    return merged, kept_buffers
+
+
+@app.command("branch")
+def merge_branch(
+    branch_name: str = typer.Argument(..., help="Target branch name to blend into current branch"),
+    weights: str = typer.Option(None, "--weights", help="Explicit weights e.g. 'main:0.7,partner:0.3'"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Check compatibility and print plan without writing a commit"),
+    message: str = typer.Option(None, "-m", "--message", help="Commit message for resulting CHECKPOINT"),
+):
+    """Weighted linear blend of two diverged branches (see docs/branch-weighted-merge.md)."""
+    try:
+        from .utils.local_commits import _get_head_info
+
+        flair_dir = Path.cwd() / ".flair"
+        if not flair_dir.exists():
+            console.print("[red]Not in a Flair repository. Run 'flair init' first.[/red]")
+            raise typer.Exit(code=1)
+
+        head = _get_head_info() or {}
+        current_branch = head.get("currentBranch")
+        if not current_branch:
+            console.print("[red]Cannot determine current branch from .flair/HEAD.[/red]")
+            raise typer.Exit(code=1)
+        if branch_name == current_branch:
+            console.print(f"[red]Cannot merge branch '{branch_name}' into itself.[/red]")
+            raise typer.Exit(code=1)
+
+        raw_weights = _parse_branch_weights(weights, current_branch, branch_name)
+        total_w = sum(raw_weights.values())
+        norm_weights_map = {k: v / total_w for k, v in raw_weights.items()}
+
+        ordered_branches = [current_branch, branch_name] + [
+            b for b in raw_weights.keys() if b not in (current_branch, branch_name)
+        ]
+
+        tips: list[tuple[str, dict[str, Any], Path]] = []
+        for bname in ordered_branches:
+            c_data, c_dir = _resolve_branch_tip(flair_dir, bname)
+            tips.append((bname, c_data, c_dir))
+
+        # Check architecture + class-space metadata compatibility.
+        base_meta = tips[0][1]
+        for bname, c_data, _ in tips[1:]:
+            if c_data.get("architectureHash") != base_meta.get("architectureHash"):
+                console.print(f"[red]✗ Incompatible architectureHash between '{current_branch}' and '{bname}'.[/red]")
+                raise typer.Exit(code=1)
+            if c_data.get("classSpaceHash") != base_meta.get("classSpaceHash"):
+                console.print(f"[red]✗ Incompatible classSpaceHash between '{current_branch}' and '{bname}'.[/red]")
+                raise typer.Exit(code=1)
+
+        # Reconstruct verified weights for each branch tip.
+        framework = str((base_meta.get("params") or {}).get("framework") or base_meta.get("architecture") or "numpy").lower()
+        if framework == "torch":
+            framework = "pytorch"
+
+        from .eval_cmd import _reconstruct_verified_weights_to_file
+        from .utils.param_io import _load_numpy_params, _load_pytorch_params
+        import tempfile
+
+        models: list[dict[str, Any]] = []
+        for bname, c_data, c_dir in tips:
+            with tempfile.TemporaryDirectory() as tmp:
+                wpath, fw = _reconstruct_verified_weights_to_file(c_data, c_dir, Path(tmp))
+                loader = _load_pytorch_params if fw == "pytorch" else _load_numpy_params
+                loaded = loader(wpath)
+                if loaded is None:
+                    raise ValueError(f"Failed to load reconstructed weights for branch '{bname}'.")
+                models.append({k: _to_numpy(v) for k, v in loaded.items()})
+
+        # Verify keys and tensor shapes match exactly.
+        base_keys = list(models[0].keys())
+        for (bname, _, _), model in zip(tips[1:], models[1:]):
+            if set(model.keys()) != set(base_keys):
+                console.print(f"[red]✗ Parameter key mismatch between '{current_branch}' and '{bname}'.[/red]")
+                raise typer.Exit(code=1)
+            for key in base_keys:
+                if model[key].shape != models[0][key].shape:
+                    console.print(f"[red]✗ Shape mismatch on '{key}': {models[0][key].shape} vs {model[key].shape}.[/red]")
+                    raise typer.Exit(code=1)
+
+        norm_list = [norm_weights_map[b] for b in ordered_branches]
+        weight_display = ", ".join(f"{b}={norm_weights_map[b]:.4f}" for b in ordered_branches)
+
+        if dry_run:
+            console.print("[green]✓ Branch merge compatibility check passed (dry-run)[/green]")
+            console.print(f"  Branches & normalized weights: {weight_display}")
+            console.print(f"  Parameters: {len(base_keys)} tensor(s)")
+            console.print("[dim]No commit written. See docs/branch-weighted-merge.md for caveats before merging.[/dim]")
+            return
+
+        merged_params, kept_buffers = _weighted_average_tensors(models, norm_list)
+        if kept_buffers:
+            console.print(
+                f"[yellow]⚠ Non-floating buffers kept from '{current_branch}': {', '.join(kept_buffers[:5])}"
+                f"{'...' if len(kept_buffers) > 5 else ''}[/yellow]"
+            )
+
+        commit_hash = str(uuid4())
+        commit_dir = flair_dir / ".local_commits" / commit_hash
+        commit_dir.mkdir(parents=True, exist_ok=True)
+        params_filename = "params.pt" if framework == "pytorch" else "params.npz"
+        saved_name = _save_aggregated_params(framework, merged_params, commit_dir / params_filename)
+        saved_path = commit_dir / saved_name
+
+        from .utils.artifact_codec import (
+            ARTIFACT_ENCODING_FULL,
+            ARTIFACT_FORMAT_VERSION,
+            COMPRESSION_MODE_LOSSLESS,
+            DELTA_ENCODING_DENSE,
+            compress_artifact_file,
+        )
+        from .utils.audit_log import append_audit_event
+        from .utils.canonical_tensor_hash import compute_reconstructed_param_hash, infer_parameter_dtype
+        from .utils.chain_hash import stamp_commit_integrity
+
+        parameter_dtype = infer_parameter_dtype(merged_params)
+        reconstructed_param_hash = compute_reconstructed_param_hash(merged_params)
+        compressed_meta = compress_artifact_file(
+            saved_path,
+            commit_dir,
+            artifact_encoding=ARTIFACT_ENCODING_FULL,
+            parameter_dtype=parameter_dtype,
+        )
+        parent_hashes = [str(c_data["commitHash"]) for _, c_data, _ in tips]
+        merge_msg = message or f"Weighted merge ({weight_display})"
+
+        commit_data: dict[str, Any] = {
+            "commitHash": commit_hash,
+            "architecture": framework,
+            "commitType": "CHECKPOINT",
+            "artifactEncoding": ARTIFACT_ENCODING_FULL,
+            "reconstructedParamHash": reconstructed_param_hash,
+            "codec": compressed_meta["codec"],
+            "compressionMode": COMPRESSION_MODE_LOSSLESS,
+            "deltaEncoding": DELTA_ENCODING_DENSE,
+            "artifactFormatVersion": ARTIFACT_FORMAT_VERSION,
+            "parameterDtype": parameter_dtype,
+            "status": "MERGER",
+            "message": merge_msg,
+            "previousCommitHash": parent_hashes[0],
+            "architectureHash": base_meta.get("architectureHash"),
+            "previousArchitectureHash": base_meta.get("architectureHash"),
+            "architectureChanged": False,
+            "classSpace": base_meta.get("classSpace"),
+            "classSpaceHash": base_meta.get("classSpaceHash"),
+            "previousClassSpaceHash": base_meta.get("classSpaceHash"),
+            "classSpaceChanged": False,
+            "params": {
+                "file": saved_name,
+                "framework": framework,
+                "source": "branch-weighted-merge",
+                "compressed": compressed_meta,
+            },
+            "deltaParams": None,
+            "metrics": {},
+            "mergedParentHashes": parent_hashes,
+            "metadata": {
+                "mergeStrategy": "weighted-branch",
+                "mergeBranches": ordered_branches,
+                "mergeWeights": norm_weights_map,
+                "keptNonFloatBuffers": kept_buffers,
+            },
+        }
+
+        commit_data, sig_warning = stamp_commit_integrity(
+            commit_data,
+            flair_dir,
+            previous_commit_hash=parent_hashes[0],
+            merged_parent_hashes=parent_hashes,
+        )
+        if sig_warning:
+            console.print(f"[yellow]⚠ {sig_warning}[/yellow]")
+
+        (commit_dir / "commit.json").write_text(json.dumps(commit_data, indent=2), encoding="utf-8")
+
+        head["latestCommitHash"] = commit_hash
+        head["previousCommit"] = commit_hash
+        (flair_dir / "HEAD").write_text(json.dumps(head, indent=2), encoding="utf-8")
+
+        append_audit_event(
+            flair_dir,
+            "merge.branch",
+            details={
+                "commitHash": commit_hash,
+                "chainHash": commit_data["chainHash"],
+                "branches": ordered_branches,
+                "weights": norm_weights_map,
+            },
+        )
+
+        console.print(f"[green]✓ Branch-weighted merge checkpoint created:[/green] {commit_hash[:12]}...")
+        console.print(f"  Weights: {weight_display}")
+        console.print("[yellow]Reminder: Run 'flair eval run' on the merged commit — compatibility does not guarantee accuracy.[/yellow]")
+
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[red]✗ Branch merge failed: {exc}[/red]")
+        raise typer.Exit(code=1)
