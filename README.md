@@ -84,6 +84,7 @@ pip install -e .
 - [Diff Command](#diff-command)
 - [Integrity, Signing, & Keys (`flair keys`, `flair verify`)](#integrity-signing--keys-flair-keys-flair-verify)
 - [Reproducible Evaluation (`flair eval`)](#reproducible-evaluation-flair-eval)
+- [Lightweight Evaluator Sandbox (Zero-Docker)](#lightweight-evaluator-sandbox-zero-docker)
 - [Audit Packs & Event Log (`flair audit`)](#audit-packs--event-log-flair-audit)
 - [Governance: Reviews, Tags, & Policy (`flair review`, `flair tag`)](#governance-reviews-tags--policy-flair-review-flair-tag)
 - [Bisect (`flair bisect`)](#bisect-flair-bisect)
@@ -1199,23 +1200,159 @@ flair eval show <result-id>
 | --- | --- |
 | `0` | Evaluation completed and all gates passed |
 | `1` | Gate failed (`--min`, `--max`, or `--max-regression`) |
-| `2` | Evaluator crashed, timed out, returned invalid output, or failed script SHA-256 verification |
+| `2` | Evaluator crashed, timed out, returned invalid output, failed script SHA-256 verification, or strict sandbox unavailable |
 | `3` | Dataset fingerprint mismatch |
 | `4` | Nondeterminism beyond `--tolerance` across `--repeat` runs |
 
-### Lightweight Zero-Docker Sandbox (`ADR 0015`)
+---
 
-All four evaluator execution commands (`flair eval run`, `flair eval verify --rerun`, `flair bisect run`, `flair audit --reproduce`) run inside a **zero-Docker, daemonless OS sandbox** by default (`--sandbox auto`) and **fail closed** (exit code `2`) if strict isolation is unavailable unless `--allow-unsandboxed` is passed:
+## Lightweight Evaluator Sandbox (Zero-Docker)
 
-| Platform / Mode | Backend | `isolationLevel` | Network Blocked | Read-Only Allowlist | Notes |
+Flair does **not** require Docker or a container daemon to evaluate models safely. Instead, all four evaluator-execution commands run through a stdlib-only, daemonless OS sandbox layer ([ADR 0015](docs/adr/0015-lightweight-zero-docker-evaluator-sandbox.md)):
+
+- `flair eval run`
+- `flair eval verify <commit> --rerun`
+- `flair bisect run`
+- `flair audit <ref> --reproduce`
+
+### Backends & Isolation Levels
+
+Every backend reports an honest **`isolationLevel`** (`strict` | `partial` | `none`) inside CLI output, `flair eval list`, `flair eval show`, and `flair audit` packs:
+
+| Platform / Mode | `--sandbox` value | `isolationLevel` | Network Blocked | Read-Only Allowlist | Details |
 | --- | --- | --- | --- | --- | --- |
-| **Linux** | `bwrap` (Bubblewrap) | `strict` | Yes (`--unshare-net`) | Yes (`--ro-bind`) | ~100 KB binary, no daemon; hides `~/.ssh`, `~/.flair`, and home dir |
-| **macOS** | `sandbox-exec` (Seatbelt) | `strict` | Yes (`(deny network*)`) | Yes | Built into macOS (zero install); writes limited to ephemeral scratch dir |
-| **Windows (opt-in)** | `wsl-bwrap` | `strict` | Yes | Yes | Requires WSL2 with `bwrap` + `python3` (uses WSL2's Linux Python env) |
-| **Windows (fallback)** | `job` (Win32 Job Object) | `partial` | No | No | Zero-install `ctypes` process-tree kill/timeout/memory limit; requires `--allow-unsandboxed` |
-| **Any OS (explicit)** | `none` | `none` | No | No | Direct subprocess; requires `--sandbox none --allow-unsandboxed` |
+| **Linux** | `bwrap` | `strict` | Yes (`--unshare-net`) | Yes (`--ro-bind`) | Bubblewrap (~100 KB binary, no daemon, unprivileged namespaces). Uses `--unshare-all`, `--clearenv`, `--die-with-parent`, `--new-session`, and ephemeral `/tmp`. |
+| **macOS** | `sandbox-exec` | `strict` | Yes (`(deny network*)`) | Yes | Built into macOS (zero install). Seatbelt profile denies default access and network, mounts inputs read-only, allows writes only in ephemeral scratch dir. *(Note: Apple marks `sandbox-exec` deprecated in manpages, though it remains built-in.)* |
+| **Windows (opt-in)** | `wsl-bwrap` | `strict` | Yes (`--unshare-net`) | Yes (`--ro-bind`) | Runs `bwrap` inside WSL2 with `python3` (uses WSL2's Linux Python environment, **not** your Windows `.venv`). |
+| **Windows (fallback)** | `job` | `partial` | No | No | Zero-install Win32 Job Object (`ctypes`). Kills process trees on timeout/close and supports real commit memory caps (`--max-memory-mb`). **Requires `--allow-unsandboxed`.** |
+| **Any OS (explicit)** | `none` | `none` | No | No | Direct subprocess with minimal env and ephemeral temp dir. **Requires `--allow-unsandboxed`.** |
 
-Default resource limits: `300s` wall-clock `--timeout` and `1 MiB` stdout/stderr capture cap. `--max-memory-mb` and `--max-cpu-seconds` are opt-in so `import torch` virtual-memory reservations never crash by default. Every **Evaluation Record** hashes and signs its `sandbox` provenance (`backend`, `isolationLevel`, `networkBlocked`, `readonlyMounts`, `limits`), displayed in `flair eval list`/`show` and `flair audit`. See [ADR 0015](docs/adr/0015-lightweight-zero-docker-evaluator-sandbox.md).
+> **Fail-closed default:** With `--sandbox auto` (the default), Flair **refuses to run** (exit code `2`) if no `strict` backend (`bwrap` / `sandbox-exec`) is available, printing an install hint instead of silently running unisolated.
+
+### What Is Visible Inside a Strict Sandbox (`bwrap` / `sandbox-exec`)
+
+**Allowed (read-only):**
+- The evaluator script (`/sandbox/evaluator.py` on `bwrap`)
+- The reconstructed temporary model weights file (`/sandbox/model.pt` or `.npz` on `bwrap`)
+- The `--dataset` file or directory (`/sandbox/dataset` on `bwrap`)
+- Your Python interpreter, active environment / `site-packages`, and required system shared libraries (so `torch`, `numpy`, etc. run with zero container image)
+
+**Allowed (writable, deleted immediately after the run):**
+- One fresh ephemeral scratch directory (`TMPDIR` / `/tmp`)
+
+**Hidden / blocked:**
+- **Network** (always disabled inside strict sandboxes; no `--allow-network` flag in v1)
+- `~/.ssh/` (your private SSH signing keys)
+- `~/.flair/` (including `session.json` and `trust.json`)
+- The rest of your repository and home directory
+
+### Setting Up a Strict Sandbox
+
+```bash
+# Debian / Ubuntu
+sudo apt install bubblewrap
+
+# Fedora / RHEL
+sudo dnf install bubblewrap
+
+# Arch Linux
+sudo pacman -S bubblewrap
+
+# macOS
+# sandbox-exec is built into macOS (no install required).
+
+# Windows (optional strict mode via WSL2)
+wsl --install
+# Inside WSL2:
+sudo apt update && sudo apt install -y bubblewrap python3
+# Note: install any evaluator dependencies (e.g. torch, numpy) inside WSL2's python3.
+```
+
+### Shared Sandbox Flags (All 4 Execution Commands)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--sandbox <mode>` | `auto` | Backend selector: `auto`, `bwrap`, `sandbox-exec`, `wsl-bwrap`, `job`, or `none`. |
+| `--allow-unsandboxed` | `false` | Explicitly allow running with `partial` (`job` on Windows) or `none` isolation when no `strict` sandbox is available. |
+| `--timeout <sec>` | `300` | Wall-clock timeout per evaluator run (seconds). Kills the process (or full Win32 Job Object tree on Windows) on expiry. |
+| `--max-memory-mb <mb>` | unset | Opt-in memory cap in MB (`JOB_OBJECT_LIMIT_JOB_MEMORY` on Windows; `RLIMIT_AS` on POSIX). Kept opt-in so `import torch` virtual-memory reservations never crash by default. |
+| `--max-cpu-seconds <sec>` | unset | Opt-in POSIX CPU time limit (`RLIMIT_CPU`). |
+
+Stdout and stderr capture are automatically capped at **`1 MiB` per stream** so a noisy or hostile script cannot exhaust memory.
+
+### Command Examples
+
+```bash
+# 1. Default strict auto-detect (Linux -> bwrap, macOS -> sandbox-exec; Windows fails closed)
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout --min accuracy=0.90
+
+# 2. Explicit backend + resource limits
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout \
+  --sandbox bwrap --timeout 180 --max-cpu-seconds 120 --max-memory-mb 4096
+
+# 3. Windows using WSL2 strict isolation (requires bwrap + python3 + evaluator deps in WSL2)
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout --sandbox wsl-bwrap
+
+# 4. Windows fallback (records backend: "job", isolationLevel: "partial")
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout --allow-unsandboxed --max-memory-mb 4096
+
+# 5. Explicitly bypass sandbox on any OS (records backend: "none", isolationLevel: "none")
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout --sandbox none --allow-unsandboxed
+
+# 6. Independent re-run verification inside sandbox
+flair eval verify HEAD --rerun --dataset ./holdout --sandbox auto [--allow-unsandboxed]
+
+# 7. Automated bisect inside sandbox
+flair bisect run --eval holdout-v1 --dataset ./holdout --min accuracy=0.90 \
+  --sandbox auto --timeout 120 [--allow-unsandboxed]
+
+# 8. Audit pack reproduction inside sandbox
+flair audit HEAD --output ./audit-pack --reproduce --dataset ./holdout \
+  --sandbox auto --timeout 300 [--allow-unsandboxed]
+```
+
+### Signed Sandbox Provenance (`Evaluation Record`)
+
+Every **Evaluation Record** saved in `.flair/evals/results/<result-id>.json` includes a `sandbox` object covered by `recordHash` and its Ed25519 signature (so `isolationLevel` cannot be edited after signing):
+
+```json
+"executionMode": "bwrap",
+"sandbox": {
+  "backend": "bwrap",
+  "isolationLevel": "strict",
+  "networkBlocked": true,
+  "readonlyMounts": true,
+  "reason": "bubblewrap (--unshare-net, read-only allowlist, --clearenv)",
+  "limits": {
+    "timeoutSeconds": 300.0,
+    "maxMemoryMb": null,
+    "maxCpuSeconds": null,
+    "maxOutputBytes": 1048576
+  }
+}
+```
+
+Inspect it anytime with `flair eval list` (look at the `Isolation` column) or `flair eval show <result-id>`.
+
+### Policy & Audit Pack Integration (`require_sandbox`)
+
+In `.flair/policy.yaml`:
+
+```yaml
+require_sandbox: true   # default: false
+```
+
+- When `require_sandbox: false` (default): `flair audit` emits a **`WARN`** (exit code `2`) if any Evaluation Record ran with `isolationLevel != "strict"`, and `limitations.md` warns about non-strict isolation.
+- When `require_sandbox: true`:
+  - `flair audit` marks non-strict Evaluation Records as **`FAIL`** (exit code `1`).
+  - `flair push` blocks pushing commits that lack a passing Evaluation Record run with `isolationLevel: "strict"`.
+
+### Troubleshooting
+
+- **`Strict sandbox 'bwrap' is not available` (Linux):** Install `bubblewrap` (`sudo apt install bubblewrap`), or pass `--allow-unsandboxed` for local testing.
+- **`No native strict sandbox is available on Windows`:** Either pass `--allow-unsandboxed` (uses Win32 Job Object `partial` containment), or install WSL2 with `bubblewrap` + `python3` (+ `torch`/`numpy`) and pass `--sandbox wsl-bwrap`.
+- **Evaluator crashes immediately with `MemoryError` / `std::bad_alloc` when using `--max-memory-mb` on Linux:** PyTorch/OpenMP reserves large virtual address space (`RLIMIT_AS`). Raise `--max-memory-mb` or omit it and rely on `--timeout` / `--max-cpu-seconds`.
+- **Dataset mismatch returns exit code `3` even without `--allow-unsandboxed`:** Dataset fingerprinting runs before sandbox launch, so tampered datasets are caught immediately on any OS.
 
 ---
 
@@ -1228,7 +1365,7 @@ Default resource limits: `300s` wall-clock `--timeout` and `1 MiB` stdout/stderr
 ```bash
 flair audit HEAD --output ./audit-pack --format json,html
 flair audit v1.0 --output ./audit-pack --framework eu-ai-act --redact
-flair audit HEAD --output ./audit-pack --reproduce --dataset ./holdout
+flair audit HEAD --output ./audit-pack --reproduce --dataset ./holdout [--sandbox auto] [--allow-unsandboxed] [--timeout 300] [--max-memory-mb MB] [--max-cpu-seconds SEC]
 flair audit HEAD --since 2026-01-01T00:00:00Z --until 2026-12-31T23:59:59Z
 ```
 
@@ -1304,8 +1441,9 @@ Non-destructive binary search for the first commit that breaks a metric or gate.
 ```bash
 flair bisect start --good <good-ref> --bad <bad-ref>
 
-# Automated bisect using a registered evaluator
-flair bisect run --eval holdout-v1 --dataset ./holdout --min accuracy=0.90 [--max ...] [--timeout SEC]
+# Automated bisect using a registered evaluator (inside lightweight OS sandbox)
+flair bisect run --eval holdout-v1 --dataset ./holdout --min accuracy=0.90 \
+  [--max ...] [--sandbox auto] [--allow-unsandboxed] [--timeout 300] [--max-memory-mb MB] [--max-cpu-seconds SEC]
 
 # Or manual bisect
 flair bisect good
