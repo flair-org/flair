@@ -865,6 +865,10 @@ def push(
                 "commitType": commit_type,
                 "previousCommitHash": resolved_parent_hash,
             }
+            for opt_key in ("chainHash", "previousCommitChainHash", "mergedParentChainHashes", "localSignature", "provenance"):
+                opt_val = c_data.get(opt_key)
+                if opt_val is not None:
+                    envelope[opt_key] = opt_val
             if ssh_identity is not None:
                 commit_signature = sign_canonical_payload(canonical_payload, ssh_identity)
                 if not commit_signature:
