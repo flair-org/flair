@@ -1169,17 +1169,24 @@ An evaluator script exposes `evaluate(model_path, dataset_path, seed) -> dict[st
 flair eval register --name holdout-v1 --script eval.py \
   --dataset ./holdout --metric accuracy:higher --metric val_loss:lower --seed 42
 
-# 2. Run evaluation on a commit's reconstructed temp weights file with gates
+# 2. Run evaluation inside a lightweight OS sandbox (no Docker) with gates
 flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout \
-  --repeat 3 --tolerance 1e-6 --timeout 120 \
+  --repeat 3 --tolerance 1e-6 --timeout 300 \
   --compare main~1 --min accuracy=0.90 --max-regression accuracy=0.01
+
+# Explicit sandbox options (Linux: bwrap, macOS: sandbox-exec, Windows: wsl-bwrap or --allow-unsandboxed)
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout \
+  --sandbox auto --max-memory-mb 4096 --max-cpu-seconds 120
+
+# Proceed on Windows/host without strict OS isolation (records isolationLevel: "partial" or "none")
+flair eval run --commit HEAD --eval holdout-v1 --dataset ./holdout --allow-unsandboxed
 
 # Proceed on dataset mismatch (records datasetStatus: "unverified-dataset")
 flair eval run --commit HEAD --eval holdout-v1 --dataset ./other --allow-dataset-mismatch
 
 # 3. Verify statically or re-run locally (upgrades tier when signed by a distinct trusted key)
 flair eval verify HEAD --result-id <id>
-flair eval verify HEAD --rerun --dataset ./holdout --tolerance 1e-6
+flair eval verify HEAD --rerun --dataset ./holdout --tolerance 1e-6 [--allow-unsandboxed]
 
 # 4. Inspect stored results
 flair eval list [--commit <ref>]
@@ -1196,7 +1203,19 @@ flair eval show <result-id>
 | `3` | Dataset fingerprint mismatch |
 | `4` | Nondeterminism beyond `--tolerance` across `--repeat` runs |
 
-> **Security notice:** Evaluator sandboxing / container isolation is intentionally omitted in v1. `flair eval` verifies the registered script's SHA-256, loads PyTorch weights with `weights_only=True`, and supports an optional `--timeout`, **but executes evaluator scripts unsandboxed with your local user privileges**. Inspect any third-party evaluator before running it.
+### Lightweight Zero-Docker Sandbox (`ADR 0015`)
+
+All four evaluator execution commands (`flair eval run`, `flair eval verify --rerun`, `flair bisect run`, `flair audit --reproduce`) run inside a **zero-Docker, daemonless OS sandbox** by default (`--sandbox auto`) and **fail closed** (exit code `2`) if strict isolation is unavailable unless `--allow-unsandboxed` is passed:
+
+| Platform / Mode | Backend | `isolationLevel` | Network Blocked | Read-Only Allowlist | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **Linux** | `bwrap` (Bubblewrap) | `strict` | Yes (`--unshare-net`) | Yes (`--ro-bind`) | ~100 KB binary, no daemon; hides `~/.ssh`, `~/.flair`, and home dir |
+| **macOS** | `sandbox-exec` (Seatbelt) | `strict` | Yes (`(deny network*)`) | Yes | Built into macOS (zero install); writes limited to ephemeral scratch dir |
+| **Windows (opt-in)** | `wsl-bwrap` | `strict` | Yes | Yes | Requires WSL2 with `bwrap` + `python3` (uses WSL2's Linux Python env) |
+| **Windows (fallback)** | `job` (Win32 Job Object) | `partial` | No | No | Zero-install `ctypes` process-tree kill/timeout/memory limit; requires `--allow-unsandboxed` |
+| **Any OS (explicit)** | `none` | `none` | No | No | Direct subprocess; requires `--sandbox none --allow-unsandboxed` |
+
+Default resource limits: `300s` wall-clock `--timeout` and `1 MiB` stdout/stderr capture cap. `--max-memory-mb` and `--max-cpu-seconds` are opt-in so `import torch` virtual-memory reservations never crash by default. Every **Evaluation Record** hashes and signs its `sandbox` provenance (`backend`, `isolationLevel`, `networkBlocked`, `readonlyMounts`, `limits`), displayed in `flair eval list`/`show` and `flair audit`. See [ADR 0015](docs/adr/0015-lightweight-zero-docker-evaluator-sandbox.md).
 
 ---
 
@@ -1216,7 +1235,7 @@ flair audit HEAD --since 2026-01-01T00:00:00Z --until 2026-12-31T23:59:59Z
 **Pack contents:**
 - `summary.html` — PASS/WARN/FAIL table per check with reasons (`--framework generic|eu-ai-act|rbi` only reorders headings as a checklist helper; it is **not** compliance certification).
 - `lineage.json`, `provenance.json`, `evals.json` (including regression flags), `reviews.json` (reviews and tags), `changes.json` (consecutive diffs from `flair diff`).
-- `limitations.md` — always included; states plainly what the pack does **not** prove (data quality, proof of training, truth of `self-reported` metrics, signer honesty, unsandboxed evaluator execution, and advisory-only local policy/trust files).
+- `limitations.md` — always included; states plainly what the pack does **not** prove (data quality, proof of training, truth of `self-reported` metrics, signer honesty, dynamic evaluator isolation status, and advisory-only local policy/trust files).
 - `manifest.json` — SHA-256 of every canonical file. Volatile fields (`exportedAt`, exporter Ed25519 signature) live exclusively in `manifest.sig`, so two clones of the same commit produce identical `manifest.json` hashes.
 - `--redact` — strips names, commit messages, review messages, and notes while preserving hashes, key fingerprints, timestamps, metrics, and trust tiers (recomputing hashes/signatures over stripped text requires the unredacted repository).
 
@@ -1244,6 +1263,7 @@ Governance reuses **only** existing Flair repository roles (`owner` / `Admin` / 
 require_signature: true
 require_eval: false
 require_independent_eval: false
+require_sandbox: false
 allow_self_approval: false
 protected_branches:
   - main
@@ -1550,7 +1570,7 @@ flair merge branch partner-exp   # Defaults to equal 0.5 / 0.5 weights
 
 ## Known Limitations & Cross-Repo Follow-Ups
 
-- **Unsandboxed evaluators:** `flair eval` and `flair bisect run` execute evaluator scripts directly on the host with caller privileges (SHA-256 checked, optional `--timeout`). No container/OS sandbox is included in v1.
+- **Windows strict sandbox gap:** Linux (`bwrap`) and macOS (`sandbox-exec`) provide strict daemonless isolation with zero Docker. On Windows without WSL2 + `bwrap` (`--sandbox wsl-bwrap`), passing `--allow-unsandboxed` runs with a Win32 Job Object (`isolationLevel: "partial"` — process-tree kill/timeout/memory limit only, no network or filesystem isolation). Audit Packs honestly warn on non-strict runs (and fail when `require_sandbox: true`).
 - **Advisory local governance:** `.flair/policy.yaml` and `.flair/keys/trust.json` are enforced locally; `.flair/audit/log` provides hash-chained tamper detection, not remote server authority.
 - **Remote `chainHash` sync (follow-up):** `flair_cli/cli/push.py` intentionally does not alter the live FlairHub push payload yet. Against a real remote server, multi-actor `clone` → `commit` requires the follow-up `flairhub-backend` change to persist and return `chainHash` / `previousCommitChainHash` (otherwise committing on top of a cloned commit without `chainHash` fails loudly under the no-legacy rule).
 - **Local branch tip sync on `commit`:** `flair commit` updates `.flair/HEAD` without updating `.flair/branches.json[currentBranch].latestCommitHash`; `flair merge branch` resolves the active branch from `HEAD` and other branches from `.flair/branches.json`.

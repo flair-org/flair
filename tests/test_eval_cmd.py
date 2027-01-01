@@ -118,7 +118,8 @@ def test_eval_register_refuses_overwrite_and_detects_dataset_tamper(cli_runner, 
     with patch("flair_cli.cli.utils.eval_store.load_ssh_agent_identities", return_value=[alice]):
         res_allow = cli_runner.invoke(
             app,
-            ["eval", "run", "--commit", "HEAD", "--eval", "holdout-v1", "--dataset", str(ds), "--allow-dataset-mismatch"],
+            ["eval", "run", "--commit", "HEAD", "--eval", "holdout-v1", "--dataset", str(ds),
+             "--allow-dataset-mismatch", "--allow-unsandboxed"],
         )
     assert res_allow.exit_code == 0, res_allow.output
     results = list((flair_dir / "evals" / "results").glob("*.json"))
@@ -148,7 +149,7 @@ def test_eval_script_tamper_and_nondeterminism_and_gates_and_crash(cli_runner, m
     ).exit_code == 0
     res_nd = cli_runner.invoke(
         app,
-        ["eval", "run", "--commit", "HEAD", "--eval", "nd-v1", "--dataset", str(ds), "--repeat", "3"],
+        ["eval", "run", "--commit", "HEAD", "--eval", "nd-v1", "--dataset", str(ds), "--repeat", "3", "--allow-unsandboxed"],
     )
     assert res_nd.exit_code == 4
 
@@ -160,7 +161,7 @@ def test_eval_script_tamper_and_nondeterminism_and_gates_and_crash(cli_runner, m
         ["eval", "register", "--name", "crash-v1", "--script", str(crash_script), "--dataset", str(ds),
          "--metric", "accuracy:higher"],
     ).exit_code == 0
-    res_crash = cli_runner.invoke(app, ["eval", "run", "--commit", "HEAD", "--eval", "crash-v1", "--dataset", str(ds)])
+    res_crash = cli_runner.invoke(app, ["eval", "run", "--commit", "HEAD", "--eval", "crash-v1", "--dataset", str(ds), "--allow-unsandboxed"])
     assert res_crash.exit_code == 2
 
     # 3. Deterministic evaluator: gate fail -> exit 1; script tamper -> exit 2
@@ -174,14 +175,14 @@ def test_eval_script_tamper_and_nondeterminism_and_gates_and_crash(cli_runner, m
     with patch("flair_cli.cli.utils.eval_store.load_ssh_agent_identities", return_value=[alice]):
         res_gate_fail = cli_runner.invoke(
             app,
-            ["eval", "run", "--commit", "HEAD", "--eval", "det-v1", "--dataset", str(ds), "--min", "accuracy=0.99"],
+            ["eval", "run", "--commit", "HEAD", "--eval", "det-v1", "--dataset", str(ds), "--min", "accuracy=0.99", "--allow-unsandboxed"],
         )
     assert res_gate_fail.exit_code == 1
 
     # Tamper stored copy of script -> hash check fails with exit code 2
     stored_script = flair_dir / "evals" / "scripts" / "det-v1.py"
     stored_script.write_text(stored_script.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
-    res_tampered = cli_runner.invoke(app, ["eval", "run", "--commit", "HEAD", "--eval", "det-v1", "--dataset", str(ds)])
+    res_tampered = cli_runner.invoke(app, ["eval", "run", "--commit", "HEAD", "--eval", "det-v1", "--dataset", str(ds), "--allow-unsandboxed"])
     assert res_tampered.exit_code == 2
     assert "SHA-256 mismatch" in res_tampered.output
 
@@ -207,7 +208,8 @@ def test_eval_independent_rerun_list_show_and_reconciliation(cli_runner, multi_a
     with patch("flair_cli.cli.utils.eval_store.load_ssh_agent_identities", return_value=[alice]):
         res_run = cli_runner.invoke(
             app,
-            ["eval", "run", "--commit", "HEAD", "--eval", "holdout-v1", "--dataset", str(ds), "--repeat", "2", "--min", "accuracy=0.85"],
+            ["eval", "run", "--commit", "HEAD", "--eval", "holdout-v1", "--dataset", str(ds),
+             "--repeat", "2", "--min", "accuracy=0.85", "--allow-unsandboxed"],
         )
     assert res_run.exit_code == 0, res_run.output
     assert "evaluated-local" in res_run.output
@@ -216,7 +218,7 @@ def test_eval_independent_rerun_list_show_and_reconciliation(cli_runner, multi_a
     with patch("flair_cli.cli.utils.eval_store.load_ssh_agent_identities", return_value=[bob]):
         res_verify = cli_runner.invoke(
             app,
-            ["eval", "verify", "HEAD", "--rerun", "--dataset", str(ds)],
+            ["eval", "verify", "HEAD", "--rerun", "--dataset", str(ds), "--allow-unsandboxed"],
         )
     assert res_verify.exit_code == 0, res_verify.output
     assert "evaluated-independent" in res_verify.output

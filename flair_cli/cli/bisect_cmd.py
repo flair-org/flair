@@ -24,6 +24,7 @@ from .utils.eval_store import (
     verify_evaluator_script_hash,
 )
 from .utils.local_commits import _get_commit_by_hash, _get_flair_dir
+from .utils.sandbox import DEFAULT_TIMEOUT_SECONDS, SandboxUnavailableError, resolve_sandbox_plan
 from .verify import _collect_lineage
 
 app = typer.Typer(help="Binary-search commit history to find the first failing commit (non-destructive)")
@@ -163,10 +164,14 @@ def run_bisect(
     dataset: Path = typer.Option(..., "--dataset", help="Local evaluation dataset path"),
     min_gate: List[str] = typer.Option(None, "--min", help="Minimum gate '<metric>=<value>'"),
     max_gate: List[str] = typer.Option(None, "--max", help="Maximum gate '<metric>=<value>'"),
-    timeout: Optional[float] = typer.Option(None, "--timeout", help="Optional timeout per run (seconds)"),
+    timeout: Optional[float] = typer.Option(DEFAULT_TIMEOUT_SECONDS, "--timeout", help="Wall-clock timeout per run (seconds)"),
+    sandbox: str = typer.Option("auto", "--sandbox", help="Sandbox backend: auto|bwrap|sandbox-exec|wsl-bwrap|job|none"),
+    allow_unsandboxed: bool = typer.Option(False, "--allow-unsandboxed", help="Allow partial or unsandboxed run when strict isolation is unavailable"),
+    max_memory_mb: Optional[int] = typer.Option(None, "--max-memory-mb", help="Optional memory limit in MB"),
+    max_cpu_seconds: Optional[int] = typer.Option(None, "--max-cpu-seconds", help="Optional POSIX CPU time limit in seconds"),
     allow_dataset_mismatch: bool = typer.Option(False, "--allow-dataset-mismatch", help="Allow dataset mismatch"),
 ) -> None:
-    """Automatically bisect by evaluating midpoint commits against gates (unsandboxed)."""
+    """Automatically bisect by evaluating midpoint commits against gates inside a lightweight OS sandbox."""
     try:
         flair_dir = _get_flair_dir()
         state = _load_state(flair_dir)
@@ -189,7 +194,19 @@ def run_bisect(
         console.print("[red]✗ Dataset fingerprint mismatch.[/red]")
         raise typer.Exit(code=3)
 
-    console.print("[yellow]⚠ Note: Evaluator scripts execute unsandboxed with your local user privileges.[/yellow]")
+    try:
+        sandbox_plan = resolve_sandbox_plan(sandbox, allow_unsandboxed=allow_unsandboxed)
+    except (SandboxUnavailableError, ValueError) as exc:
+        console.print(f"[red]✗ Sandbox unavailable: {exc}[/red]")
+        raise typer.Exit(code=2)
+
+    if sandbox_plan.isolation_level == "strict":
+        console.print(f"Sandbox: [green]{sandbox_plan.backend}[/green] (isolation: strict)")
+    else:
+        console.print(
+            f"[yellow]⚠ Sandbox: {sandbox_plan.backend} (isolation: {sandbox_plan.isolation_level}) — "
+            f"{sandbox_plan.reason}[/yellow]"
+        )
     seed = int(eval_entry.get("seed", 42))
 
     while state.get("currentIndex") is not None:
@@ -203,8 +220,17 @@ def run_bisect(
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 model_path, _ = _reconstruct_verified_weights_to_file(c_res[0], c_res[1], Path(tmp))
-                metrics, _, _ = run_evaluator_subprocess(script_path, model_path, dataset, seed, timeout=timeout)
-            except Exception as exc:
+                metrics, _, _ = run_evaluator_subprocess(
+                    script_path,
+                    model_path,
+                    dataset,
+                    seed,
+                    timeout=timeout,
+                    sandbox_plan=sandbox_plan,
+                    max_memory_mb=max_memory_mb,
+                    max_cpu_seconds=max_cpu_seconds,
+                )
+            except (Exception, SandboxUnavailableError) as exc:
                 console.print(f"[red]✗ Failed evaluating {curr_hash[:12]}...: {exc}[/red]")
                 raise typer.Exit(code=2)
 

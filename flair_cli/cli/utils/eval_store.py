@@ -203,14 +203,29 @@ def verify_evaluator_script_hash(entry: dict[str, Any], script_path: Path) -> tu
     return True, "ok"
 
 
-# Inline bootstrap executed in an isolated Python subprocess (unsandboxed per ADR 0014).
+# Inline bootstrap executed inside the selected SandboxPlan (ADR 0015).
 _RUNNER_BOOTSTRAP = r"""
 import importlib.util
 import json
 import math
+import os
 import sys
 
+def _apply_posix_limits():
+    try:
+        import resource
+    except ImportError:
+        return
+    cpu_sec = int(os.environ.get("FLAIR_SANDBOX_MAX_CPU_SECONDS") or "0")
+    if cpu_sec > 0:
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec))
+    mem_mb = int(os.environ.get("FLAIR_SANDBOX_MAX_MEMORY_MB") or "0")
+    if mem_mb > 0:
+        limit_bytes = mem_mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+
 def main():
+    _apply_posix_limits()
     script_path = sys.argv[1]
     model_path = sys.argv[2]
     dataset_path = sys.argv[3]
@@ -254,45 +269,42 @@ def run_evaluator_subprocess(
     dataset_path: Path,
     seed: int,
     *,
-    timeout: float | None = None,
+    timeout: float | None = 300.0,
+    sandbox_plan: Any = None,
+    max_memory_mb: int | None = None,
+    max_cpu_seconds: int | None = None,
 ) -> tuple[dict[str, float], float, str]:
-    """Execute an evaluator script in an unsandboxed local Python subprocess.
+    """Execute an evaluator script inside ``sandbox_plan`` (defaults to strict auto-detect).
 
     Returns ``(metrics_dict, duration_seconds, raw_output_sha256)``.
-    Raises ``RuntimeError`` on crash, timeout, or invalid output.
+    Raises ``SandboxUnavailableError`` if strict isolation is unavailable and disallowed,
+    or ``RuntimeError`` on crash, timeout, or invalid output.
     """
-    cmd = [
-        sys.executable,
-        "-c",
-        _RUNNER_BOOTSTRAP,
-        str(script_path.resolve()),
-        str(model_path.resolve()),
-        str(dataset_path.resolve()),
-        str(seed),
-    ]
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Evaluator timed out after {timeout}s.") from exc
-    duration = time.monotonic() - start
+    from .sandbox import resolve_sandbox_plan, run_python_in_sandbox
 
-    combined = (proc.stdout or "") + (proc.stderr or "")
+    plan = sandbox_plan if sandbox_plan is not None else resolve_sandbox_plan("auto", allow_unsandboxed=False)
+    rc, stdout, stderr, duration = run_python_in_sandbox(
+        plan=plan,
+        bootstrap_code=_RUNNER_BOOTSTRAP,
+        script_path=script_path,
+        model_path=model_path,
+        dataset_path=dataset_path,
+        seed=seed,
+        timeout=timeout,
+        max_memory_mb=max_memory_mb,
+        max_cpu_seconds=max_cpu_seconds,
+    )
+
+    combined = (stdout or "") + (stderr or "")
     output_hash = hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()
 
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"Evaluator exited with code {proc.returncode}: {detail}")
+    if rc != 0:
+        detail = (stderr or stdout or "").strip()
+        raise RuntimeError(f"Evaluator exited with code {rc}: {detail}")
 
     marker = "__FLAIR_EVAL_RESULT__"
     payload_line = None
-    for line in (proc.stdout or "").splitlines():
+    for line in (stdout or "").splitlines():
         if line.startswith(marker):
             payload_line = line[len(marker):]
     if payload_line is None:
@@ -491,11 +503,21 @@ def create_and_save_eval_record(
     comparison: dict[str, Any] | None = None,
     identity: SSHAgentIdentity | None = None,
     rerun_of: str | None = None,
+    sandbox_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Build, optionally sign, and persist an immutable Evaluation Record sidecar."""
     chain_hash = commit_data.get("chainHash")
     if not chain_hash:
         raise ValueError("Target commit is missing required 'chainHash'.")
+
+    effective_sandbox = sandbox_meta or {
+        "backend": "none",
+        "isolationLevel": "none",
+        "networkBlocked": False,
+        "readonlyMounts": False,
+        "reason": "no sandbox metadata provided",
+        "limits": {},
+    }
 
     record: dict[str, Any] = {
         "version": 1,
@@ -522,7 +544,8 @@ def create_and_save_eval_record(
         "gatesPassed": gates_passed,
         "comparison": comparison,
         "rerunOf": rerun_of,
-        "executionMode": "unsandboxed-local",
+        "executionMode": effective_sandbox.get("backend") or "none",
+        "sandbox": effective_sandbox,
     }
 
     record_hash = compute_eval_record_hash(record)

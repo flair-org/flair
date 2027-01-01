@@ -47,6 +47,7 @@ from .utils.key_store import utc_now_iso
 from .utils.local_commits import _get_commit_by_hash, _get_flair_dir
 from .utils.param_io import _save_numpy_params, _save_pytorch_params
 from .utils.reconstruction import reconstruct_and_verify_chain
+from .utils.sandbox import DEFAULT_TIMEOUT_SECONDS, SandboxUnavailableError, resolve_sandbox_plan
 from .verify import _collect_lineage, _infer_framework, _resolve_target_commit
 
 app = typer.Typer(help="Register, run, and verify reproducible model evaluations")
@@ -163,7 +164,15 @@ def run(
     dataset: Path = typer.Option(..., "--dataset", help="Path to local evaluation dataset"),
     repeat: int = typer.Option(1, "--repeat", help="Number of repeated runs to check determinism"),
     tolerance: float = typer.Option(1e-6, "--tolerance", help="Max allowed metric drift across repeats"),
-    timeout: Optional[float] = typer.Option(None, "--timeout", help="Optional wall-clock timeout per run (seconds)"),
+    timeout: Optional[float] = typer.Option(DEFAULT_TIMEOUT_SECONDS, "--timeout", help="Wall-clock timeout per run (seconds)"),
+    sandbox: str = typer.Option("auto", "--sandbox", help="Sandbox backend: auto|bwrap|sandbox-exec|wsl-bwrap|job|none"),
+    allow_unsandboxed: bool = typer.Option(
+        False,
+        "--allow-unsandboxed",
+        help="Allow running with partial (Windows Job Object) or no sandbox when strict isolation is unavailable",
+    ),
+    max_memory_mb: Optional[int] = typer.Option(None, "--max-memory-mb", help="Optional memory limit in MB"),
+    max_cpu_seconds: Optional[int] = typer.Option(None, "--max-cpu-seconds", help="Optional POSIX CPU time limit in seconds"),
     compare: Optional[str] = typer.Option(None, "--compare", help="Compare metrics against another commit ref"),
     min_gate: List[str] = typer.Option(None, "--min", help="Minimum gate '<metric>=<value>' (repeatable)"),
     max_gate: List[str] = typer.Option(None, "--max", help="Maximum gate '<metric>=<value>' (repeatable)"),
@@ -174,7 +183,7 @@ def run(
         help="Proceed on dataset mismatch and mark result as 'unverified-dataset'",
     ),
 ) -> None:
-    """Run a registered evaluator against a commit's reconstructed weights (unsandboxed)."""
+    """Run a registered evaluator against a commit's reconstructed weights in a lightweight OS sandbox."""
     if repeat < 1:
         console.print("[red]--repeat must be >= 1[/red]")
         raise typer.Exit(code=2)
@@ -216,7 +225,7 @@ def run(
         console.print(f"[red]✗ Evaluator integrity check failed: {script_reason}[/red]")
         raise typer.Exit(code=2)
 
-    # 2. Verify dataset fingerprint.
+    # 2. Verify dataset fingerprint (read-only hashing, before executing or resolving sandbox).
     try:
         actual_manifest = compute_dataset_fingerprint(dataset)
     except Exception as exc:
@@ -240,6 +249,18 @@ def run(
     else:
         console.print(f"Dataset fingerprint matches [cyan]{eval_name}[/cyan] ({actual_root[:12]}...)")
 
+    # 2b. Resolve lightweight OS sandbox (fail closed if strict isolation unavailable).
+    try:
+        sandbox_plan = resolve_sandbox_plan(sandbox, allow_unsandboxed=allow_unsandboxed)
+    except (SandboxUnavailableError, ValueError) as exc:
+        console.print(f"[red]✗ Sandbox unavailable: {exc}[/red]")
+        raise typer.Exit(code=2)
+    sandbox_meta = sandbox_plan.to_metadata(
+        timeout=timeout,
+        max_memory_mb=max_memory_mb,
+        max_cpu_seconds=max_cpu_seconds,
+    )
+
     # 3. Reconstruct commit parameters and verify hashes into a temp file.
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -249,10 +270,14 @@ def run(
             raise typer.Exit(code=2)
         console.print(f"Reconstructed {short_hash}... parameter hash verified")
 
-        # 4. Execute evaluator unsandboxed (ADR 0014).
-        console.print(
-            "[yellow]⚠ Note: Evaluator scripts execute unsandboxed with your local user privileges.[/yellow]"
-        )
+        # 4. Execute evaluator inside selected sandbox backend (ADR 0015).
+        if sandbox_plan.isolation_level == "strict":
+            console.print(f"Sandbox: [green]{sandbox_plan.backend}[/green] (isolation: strict, network blocked, read-only mounts)")
+        else:
+            console.print(
+                f"[yellow]⚠ Sandbox: {sandbox_plan.backend} (isolation: {sandbox_plan.isolation_level}) — "
+                f"{sandbox_plan.reason}[/yellow]"
+            )
 
         seed = int(eval_entry.get("seed", 42))
         started_at = utc_now_iso()
@@ -268,8 +293,11 @@ def run(
                     dataset,
                     seed,
                     timeout=timeout,
+                    sandbox_plan=sandbox_plan,
+                    max_memory_mb=max_memory_mb,
+                    max_cpu_seconds=max_cpu_seconds,
                 )
-            except RuntimeError as exc:
+            except (RuntimeError, SandboxUnavailableError) as exc:
                 console.print(f"[red]✗ Run {idx}/{repeat} failed: {exc}[/red]")
                 raise typer.Exit(code=2)
 
@@ -361,6 +389,7 @@ def run(
             gates=gate_results,
             gates_passed=gates_passed,
             comparison=comparison_info,
+            sandbox_meta=sandbox_meta,
         )
 
         signer_info = (
@@ -384,7 +413,11 @@ def verify_eval(
     rerun: bool = typer.Option(False, "--rerun", help="Re-execute evaluator locally and compare within tolerance"),
     dataset: Optional[Path] = typer.Option(None, "--dataset", help="Local dataset path (required for --rerun)"),
     tolerance: float = typer.Option(1e-6, "--tolerance", help="Metric comparison tolerance for --rerun"),
-    timeout: Optional[float] = typer.Option(None, "--timeout", help="Optional timeout per run (seconds)"),
+    timeout: Optional[float] = typer.Option(DEFAULT_TIMEOUT_SECONDS, "--timeout", help="Wall-clock timeout per run (seconds)"),
+    sandbox: str = typer.Option("auto", "--sandbox", help="Sandbox backend: auto|bwrap|sandbox-exec|wsl-bwrap|job|none"),
+    allow_unsandboxed: bool = typer.Option(False, "--allow-unsandboxed", help="Allow partial or unsandboxed run when strict isolation is unavailable"),
+    max_memory_mb: Optional[int] = typer.Option(None, "--max-memory-mb", help="Optional memory limit in MB"),
+    max_cpu_seconds: Optional[int] = typer.Option(None, "--max-cpu-seconds", help="Optional POSIX CPU time limit in seconds"),
 ) -> None:
     """Statically verify or re-run an Evaluation Record (upgrades tier on distinct trusted signer)."""
     try:
@@ -435,6 +468,17 @@ def verify_eval(
         console.print("[red]✗ Dataset fingerprint mismatch during --rerun.[/red]")
         raise typer.Exit(code=3)
 
+    try:
+        sandbox_plan = resolve_sandbox_plan(sandbox, allow_unsandboxed=allow_unsandboxed)
+    except (SandboxUnavailableError, ValueError) as exc:
+        console.print(f"[red]✗ Sandbox unavailable: {exc}[/red]")
+        raise typer.Exit(code=2)
+    sandbox_meta = sandbox_plan.to_metadata(
+        timeout=timeout,
+        max_memory_mb=max_memory_mb,
+        max_cpu_seconds=max_cpu_seconds,
+    )
+
     with tempfile.TemporaryDirectory() as tmp:
         try:
             model_path, framework = _reconstruct_verified_weights_to_file(commit_data, commit_dir, Path(tmp))
@@ -442,9 +486,13 @@ def verify_eval(
             console.print(f"[red]✗ Reconstruction failed: {exc}[/red]")
             raise typer.Exit(code=2)
 
-        console.print(
-            "[yellow]⚠ Note: Evaluator scripts execute unsandboxed with your local user privileges.[/yellow]"
-        )
+        if sandbox_plan.isolation_level == "strict":
+            console.print(f"Sandbox: [green]{sandbox_plan.backend}[/green] (isolation: strict)")
+        else:
+            console.print(
+                f"[yellow]⚠ Sandbox: {sandbox_plan.backend} (isolation: {sandbox_plan.isolation_level}) — "
+                f"{sandbox_plan.reason}[/yellow]"
+            )
         started_at = utc_now_iso()
         try:
             rerun_metrics, dur, out_hash = run_evaluator_subprocess(
@@ -453,8 +501,11 @@ def verify_eval(
                 dataset,
                 int(record.get("seed", 42)),
                 timeout=timeout,
+                sandbox_plan=sandbox_plan,
+                max_memory_mb=max_memory_mb,
+                max_cpu_seconds=max_cpu_seconds,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, SandboxUnavailableError) as exc:
             console.print(f"[red]✗ Re-run failed: {exc}[/red]")
             raise typer.Exit(code=2)
         ended_at = utc_now_iso()
@@ -482,6 +533,7 @@ def verify_eval(
         gates=[],
         gates_passed=True,
         rerun_of=record["resultId"],
+        sandbox_meta=sandbox_meta,
     )
     console.print(
         f"[green]✓ Re-run matched {record['resultId']}[/green] -> stored {new_record['resultId']} "
@@ -518,6 +570,7 @@ def list_evals(
     table.add_column("Commit", no_wrap=True)
     table.add_column("Evaluator", no_wrap=True)
     table.add_column("Tier", no_wrap=True)
+    table.add_column("Isolation", no_wrap=True)
     table.add_column("Dataset", no_wrap=True)
     table.add_column("Signer", no_wrap=True)
     table.add_column("Gates", no_wrap=True)
@@ -527,6 +580,7 @@ def list_evals(
         tier = rec.get("trustTier") or "evaluated-local"
         if c_res:
             tier, _ = derive_trust_tier(rec, c_res[0], flair_dir)
+        iso = (rec.get("sandbox") or {}).get("isolationLevel") or "none"
         signer_raw = rec["signature"]["keyFingerprint"] if isinstance(rec.get("signature"), dict) else "unsigned"
         signer = signer_raw if signer_raw == "unsigned" else f"{signer_raw[:19]}..."
         gates_label = "[green]PASS[/green]" if rec.get("gatesPassed", True) else "[red]FAIL[/red]"
@@ -535,6 +589,7 @@ def list_evals(
             str(rec.get("commitHash") or "")[:12],
             str(rec.get("evaluatorName") or "-"),
             tier,
+            iso,
             str(rec.get("datasetStatus") or "-"),
             signer,
             gates_label,

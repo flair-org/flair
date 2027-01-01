@@ -398,6 +398,7 @@ def check_push_policy(
     require_sig = bool(policy.get("require_signature"))
     require_eval = bool(policy.get("require_eval"))
     require_indep_eval = bool(policy.get("require_independent_eval"))
+    require_sandbox = bool(policy.get("require_sandbox"))
     protected_branches = set(policy.get("protected_branches") or [])
     branch_protected = target_branch_name in protected_branches
 
@@ -411,7 +412,7 @@ def check_push_policy(
             ch_ok, ch_reason = verify_commit_chain_hash(c_data)
             if not ch_ok:
                 return False, f"Commit {c_hash}: {ch_reason}"
-        elif require_sig or require_eval or branch_protected:
+        elif require_sig or require_eval or require_sandbox or branch_protected:
             return False, f"Commit {c_hash}: missing required 'chainHash'"
 
         sig_status, sig_detail = verify_commit_local_signature(c_data, flair_dir)
@@ -421,13 +422,20 @@ def check_push_policy(
             return False, f"Commit {c_hash}: policy requires signed commits (require_signature: true)"
 
         c_chain = str(c_data.get("chainHash") or "")
-        if require_eval or require_indep_eval:
+        if require_eval or require_indep_eval or require_sandbox:
             matching_evals = [
                 r for r in all_evals
                 if r.get("chainHash") == c_chain and r.get("gatesPassed", True)
             ]
             if not matching_evals:
                 return False, f"Commit {c_hash}: policy requires a passing Evaluation Record"
+            if require_sandbox:
+                has_strict = any(
+                    isinstance(ev.get("sandbox"), dict) and ev["sandbox"].get("isolationLevel") == "strict"
+                    for ev in matching_evals
+                )
+                if not has_strict:
+                    return False, f"Commit {c_hash}: policy requires an Evaluation Record run in a strict sandbox (require_sandbox: true)"
             if require_indep_eval:
                 has_indep = False
                 for ev in matching_evals:

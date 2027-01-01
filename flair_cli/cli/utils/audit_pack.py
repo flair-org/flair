@@ -74,7 +74,12 @@ def _redact_value(text: Any) -> Any:
     return "[REDACTED]"
 
 
-def _build_limitations_md(redacted: bool) -> str:
+def _build_limitations_md(redacted: bool, *, has_non_strict_eval: bool = False) -> str:
+    sandbox_note = (
+        "- **Evaluator isolation:** One or more evaluations in this pack ran with `isolationLevel != \"strict\"` (partial Windows Job Object or unsandboxed). Inspect third-party evaluator scripts before trusting or re-running them."
+        if has_non_strict_eval
+        else "- **Evaluator isolation:** Strict OS sandboxes (`bwrap` / `sandbox-exec`) block network access and restrict writes to an ephemeral directory, but do not defend against host kernel vulnerabilities."
+    )
     lines = [
         "# Audit Pack Limitations",
         "",
@@ -87,7 +92,7 @@ def _build_limitations_md(redacted: bool) -> str:
         "- **Proof of training:** This pack does not cryptographically prove that training actually occurred as described. Optional zero-knowledge proofs (`flair-zkp`) prove quantized inference only, not training.",
         "- **Truth of `self-reported` metrics:** Values staged with `flair metrics set` or `flair-export` are labeled `self-reported` and are not verified by Flair.",
         "- **Signer honesty:** Cryptographic signatures prove control of a signing key at the recorded timestamp, not that the signer acted honestly.",
-        "- **Sandboxed evaluator execution:** In this version, `flair eval` executes evaluator scripts **unsandboxed** with the caller's local user privileges. Users must inspect third-party evaluators before running them.",
+        sandbox_note,
         "- **Remote policy enforcement:** Local `.flair/policy.yaml` and `.flair/keys/` are advisory on a user's own machine until FlairHub enforces them server-side. `.flair/audit/log` provides hash-chained tamper detection, not remote authority.",
     ]
     if redacted:
@@ -226,6 +231,7 @@ def _render_summary_html(
         f"<tr><td><code>{html.escape(str(e.get('resultId') or '-'))}</code></td>"
         f"<td>{html.escape(str(e.get('evaluatorName') or '-'))}</td>"
         f"<td><strong>{html.escape(str(e.get('trustTier') or 'evaluated-local'))}</strong></td>"
+        f"<td>{html.escape(str((e.get('sandbox') or {}).get('isolationLevel') or 'none'))}</td>"
         f"<td>{html.escape(str(e.get('datasetStatus') or '-'))}</td>"
         f"<td>{html.escape(json.dumps(e.get('metrics') or {}, sort_keys=True))}</td></tr>"
         for e in eval_entries
@@ -240,12 +246,12 @@ def _render_summary_html(
     tag_text = ", ".join(html.escape(str(t.get("name"))) for t in tags_entries) or "None"
     arch_text = f"{len(arch_changes)} architecture change(s)" if arch_changes else "No architecture changes"
 
-    empty_eval_row = "<tr><td colspan='5'>No evaluation records (only self-reported metrics if any).</td></tr>"
+    empty_eval_row = "<tr><td colspan='6'>No evaluation records (only self-reported metrics if any).</td></tr>"
     sections_html = {
         "integrity": f"<table><thead><tr><th>Check</th><th>Status</th><th>Reason</th></tr></thead><tbody>{check_rows}</tbody></table>",
         "inventory": f"<p>Commits in lineage: <strong>{len(lineage_entries)}</strong> | Tags: <strong>{tag_text}</strong> | {html.escape(arch_text)} | Framework layout: <code>{html.escape(framework)}</code> (checklist helper only, not certification) | Redacted: <strong>{'yes' if redacted else 'no'}</strong></p>",
         "provenance": f"<table><thead><tr><th>Commit</th><th>Chain Hash</th><th>Type</th><th>Signature</th><th>Message</th></tr></thead><tbody>{lineage_rows}</tbody></table>",
-        "evals": f"<table><thead><tr><th>Result ID</th><th>Evaluator</th><th>Tier</th><th>Dataset</th><th>Metrics</th></tr></thead><tbody>{eval_rows or empty_eval_row}</tbody></table>",
+        "evals": f"<table><thead><tr><th>Result ID</th><th>Evaluator</th><th>Tier</th><th>Isolation</th><th>Dataset</th><th>Metrics</th></tr></thead><tbody>{eval_rows or empty_eval_row}</tbody></table>",
         "governance": f"<table><thead><tr><th>Decision</th><th>Role</th><th>Signer</th><th>Message</th></tr></thead><tbody>{review_rows}</tbody></table>",
         "changes": f"<p>Consecutive diff records included in <code>changes.json</code>: <strong>{len(changes_entries)}</strong>.</p>",
     }
@@ -309,6 +315,7 @@ def build_audit_pack(
 
     policy = load_policy(flair_dir)
     require_signature = bool(policy.get("require_signature"))
+    require_sandbox = bool(policy.get("require_sandbox"))
     commits_by_hash = {str(c.get("commitHash")): c for c, _ in lineage}
 
     checks: list[dict[str, Any]] = []
@@ -403,6 +410,7 @@ def build_audit_pack(
     chain_to_commit = {str(c.get("chainHash")): c for c, _ in filtered_lineage if c.get("chainHash")}
     all_evals = load_all_eval_records(flair_dir)
     eval_entries: list[dict[str, Any]] = []
+    has_non_strict_eval = False
     for rec in sorted(all_evals, key=lambda r: (r.get("startedAt") or "", r.get("resultId") or "")):
         c_data = chain_to_commit.get(str(rec.get("chainHash") or ""))
         if not c_data:
@@ -411,6 +419,24 @@ def build_audit_pack(
         if not ev_ok:
             has_failure = True
             checks.append({"check": f"eval:{rec.get('resultId')}", "status": "FAIL", "reason": detail})
+        sandbox_info = rec.get("sandbox") if isinstance(rec.get("sandbox"), dict) else {"backend": "none", "isolationLevel": "none"}
+        iso_level = sandbox_info.get("isolationLevel") or "none"
+        if iso_level != "strict":
+            has_non_strict_eval = True
+            if require_sandbox:
+                has_failure = True
+                checks.append({
+                    "check": f"sandbox:{rec.get('resultId')}",
+                    "status": "FAIL",
+                    "reason": f"policy requires strict sandbox, but eval ran with isolationLevel='{iso_level}' ({sandbox_info.get('backend')})",
+                })
+            else:
+                has_warning = True
+                checks.append({
+                    "check": f"sandbox:{rec.get('resultId')}",
+                    "status": "WARN",
+                    "reason": f"eval ran with isolationLevel='{iso_level}' ({sandbox_info.get('backend')})",
+                })
         eval_entries.append(
             {
                 "resultId": rec.get("resultId"),
@@ -431,6 +457,7 @@ def build_audit_pack(
                 "endedAt": rec.get("endedAt"),
                 "signature": rec.get("signature"),
                 "executionMode": rec.get("executionMode"),
+                "sandbox": sandbox_info,
             }
         )
 
@@ -529,7 +556,7 @@ def build_audit_pack(
             {"version": 1, "diffs": changes_entries}
         ).encode("utf-8")
 
-    written_files["limitations.md"] = _build_limitations_md(redacted=redacted).encode("utf-8")
+    written_files["limitations.md"] = _build_limitations_md(redacted=redacted, has_non_strict_eval=has_non_strict_eval).encode("utf-8")
 
     if "html" in formats:
         written_files["summary.html"] = _render_summary_html(

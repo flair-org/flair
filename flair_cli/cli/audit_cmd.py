@@ -38,6 +38,7 @@ from .utils.eval_store import (
     verify_evaluator_script_hash,
 )
 from .utils.local_commits import _get_commit_by_hash, _get_flair_dir
+from .utils.sandbox import DEFAULT_TIMEOUT_SECONDS, SandboxUnavailableError, resolve_sandbox_plan
 from .verify import _collect_lineage, _resolve_target_commit
 
 console = Console()
@@ -79,6 +80,10 @@ def _run_reproduction(
     dataset: Optional[Path],
     tolerance: float,
     timeout: Optional[float],
+    sandbox: str,
+    allow_unsandboxed: bool,
+    max_memory_mb: Optional[int],
+    max_cpu_seconds: Optional[int],
 ) -> dict[str, Any]:
     commit_data, commit_dir = target_commit
     evals = [r for r in load_all_eval_records(flair_dir) if r.get("chainHash") == commit_data.get("chainHash")]
@@ -97,21 +102,30 @@ def _run_reproduction(
         ds_manifest = compute_dataset_fingerprint(dataset)
         if ds_manifest["rootHash"] != eval_entry["datasetFingerprint"]["rootHash"]:
             return {"check": "reproduce", "status": "FAIL", "reason": "dataset fingerprint mismatch during reproduction"}
+        sandbox_plan = resolve_sandbox_plan(sandbox, allow_unsandboxed=allow_unsandboxed)
         with tempfile.TemporaryDirectory() as tmp:
             model_path, _ = _reconstruct_verified_weights_to_file(commit_data, commit_dir, Path(tmp))
-            console.print("[yellow]⚠ Note: --reproduce runs the evaluator unsandboxed with your local privileges.[/yellow]")
+            if sandbox_plan.isolation_level == "strict":
+                console.print(f"Sandbox: [green]{sandbox_plan.backend}[/green] (isolation: strict)")
+            else:
+                console.print(
+                    f"[yellow]⚠ --reproduce sandbox: {sandbox_plan.backend} (isolation: {sandbox_plan.isolation_level})[/yellow]"
+                )
             metrics, _, _ = run_evaluator_subprocess(
                 script_path,
                 model_path,
                 dataset,
                 int(rec.get("seed", 42)),
                 timeout=timeout,
+                sandbox_plan=sandbox_plan,
+                max_memory_mb=max_memory_mb,
+                max_cpu_seconds=max_cpu_seconds,
             )
         within, drift = compare_metrics_within_tolerance(rec["metrics"], metrics, tolerance)
         if not within:
             return {"check": "reproduce", "status": "FAIL", "reason": f"reproduction mismatch: {drift}"}
-        return {"check": "reproduce", "status": "PASS", "reason": f"matched stored result {rec['resultId']} within tolerance {tolerance:.1e}"}
-    except Exception as exc:
+        return {"check": "reproduce", "status": "PASS", "reason": f"matched stored result {rec['resultId']} within tolerance {tolerance:.1e} (sandbox: {sandbox_plan.backend}/{sandbox_plan.isolation_level})"}
+    except (Exception, SandboxUnavailableError) as exc:
         return {"check": "reproduce", "status": "FAIL", "reason": str(exc)}
 
 
@@ -125,7 +139,11 @@ def pack(
     reproduce: bool = typer.Option(False, "--reproduce", help="Reconstruct weights and re-run latest evaluator"),
     dataset: Optional[Path] = typer.Option(None, "--dataset", help="Local dataset path for --reproduce"),
     tolerance: float = typer.Option(1e-6, "--tolerance", help="Metric comparison tolerance for --reproduce"),
-    timeout: Optional[float] = typer.Option(None, "--timeout", help="Optional timeout (seconds) for --reproduce"),
+    timeout: Optional[float] = typer.Option(DEFAULT_TIMEOUT_SECONDS, "--timeout", help="Wall-clock timeout (seconds) for --reproduce"),
+    sandbox: str = typer.Option("auto", "--sandbox", help="Sandbox backend for --reproduce: auto|bwrap|sandbox-exec|wsl-bwrap|job|none"),
+    allow_unsandboxed: bool = typer.Option(False, "--allow-unsandboxed", help="Allow partial or unsandboxed --reproduce when strict isolation is unavailable"),
+    max_memory_mb: Optional[int] = typer.Option(None, "--max-memory-mb", help="Optional memory limit in MB for --reproduce"),
+    max_cpu_seconds: Optional[int] = typer.Option(None, "--max-cpu-seconds", help="Optional POSIX CPU time limit in seconds for --reproduce"),
     framework: str = typer.Option("generic", "--framework", help="Section layout: generic|eu-ai-act|rbi"),
     redact: bool = typer.Option(False, "--redact", help="Strip names and free-text messages"),
 ) -> None:
@@ -162,7 +180,21 @@ def pack(
         console.print(f"[red]✗ Lineage error: {exc}[/red]")
         raise typer.Exit(code=1)
 
-    repro_check = _run_reproduction(flair_dir, target, dataset, tolerance, timeout) if reproduce else None
+    repro_check = (
+        _run_reproduction(
+            flair_dir,
+            target,
+            dataset,
+            tolerance,
+            timeout,
+            sandbox,
+            allow_unsandboxed,
+            max_memory_mb,
+            max_cpu_seconds,
+        )
+        if reproduce
+        else None
+    )
 
     exit_code, manifest_hash, checks = build_audit_pack(
         flair_dir,

@@ -162,6 +162,14 @@ _Avoid_: Dataset hash, data snapshot, data backup
 The provenance classification attached to every metric — `self-reported` (entered manually or exported), `evaluated-local` (computed by `flair eval` and unsigned or signed by the commit signer), or `evaluated-independent` (computed and signed by a different trusted identity than the commit signer).
 _Avoid_: Confidence level, verification badge, metric status
 
+**Evaluator Sandbox**:
+A lightweight, daemonless OS isolation layer (no Docker) that executes a registered **Evaluator** without network access, with read-only inputs and ephemeral scratch storage, and records its actual **Isolation Level** in the **Evaluation Record**.
+_Avoid_: Container runner, Docker eval, VM sandbox
+
+**Isolation Level**:
+The honest classification of how strongly an **Evaluator** ran: `strict` (network blocked and read-only filesystem allowlist via `bwrap` or `sandbox-exec`), `partial` (process-tree resource/timeout containment without network or filesystem isolation, such as a Windows Job Object), or `none` (direct unsandboxed subprocess).
+_Avoid_: Safe mode, sandbox flag, security score
+
 **Audit Pack**:
 A deterministic, signed evidence bundle generated from a commit's lineage containing verification results, provenance, evaluation records, review records, structural change summaries, and an explicit limitations statement.
 _Avoid_: Compliance certificate, audit report, model dossier

@@ -107,7 +107,7 @@ def test_branch_from_commit_and_manual_and_auto_bisect(cli_runner, multi_actor_e
     assert cli_runner.invoke(app, ["bisect", "start", "--good", c1["commitHash"], "--bad", c4["commitHash"]]).exit_code == 0
     res_run = cli_runner.invoke(
         app,
-        ["bisect", "run", "--eval", "score-v1", "--dataset", str(ds), "--min", "accuracy=0.80"],
+        ["bisect", "run", "--eval", "score-v1", "--dataset", str(ds), "--min", "accuracy=0.80", "--allow-unsandboxed"],
     )
     assert res_run.exit_code == 0, res_run.output
     assert c3["commitHash"][:12] in res_run.output

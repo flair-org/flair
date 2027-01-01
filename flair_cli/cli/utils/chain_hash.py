@@ -41,6 +41,8 @@ def load_policy(flair_dir: Path) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "require_signature": False,
         "require_eval": False,
+        "require_independent_eval": False,
+        "require_sandbox": False,
         "allow_self_approval": False,
         "protected_branches": [],
         "protected_tags": [],
