@@ -253,3 +253,89 @@ def reconstruct_and_verify_chain(
 
     assert current_params is not None
     return current_params
+
+
+def _collect_lineage_for_reconstruction(target_commit_hash: str) -> list[tuple[dict[str, Any], Path]]:
+    """Collect commits from earliest reachable ancestor to target (oldest first)."""
+    chain: list[tuple[dict[str, Any], Path]] = []
+    current: str | None = target_commit_hash
+    visited: set[str] = set()
+    while current and current != "_GENESIS_COMMIT_":
+        if current in visited:
+            raise ValueError(f"Cycle detected in commit history at {current[:16]}...")
+        visited.add(current)
+        result = _get_commit_by_hash(current)
+        if not result:
+            raise ValueError(f"Missing ancestor commit {current[:16]}... required for reconstruction.")
+        c_data, c_dir = result
+        chain.append((c_data, c_dir))
+        current = c_data.get("previousCommitHash")
+    chain.reverse()
+    return chain
+
+
+def _infer_framework_for_reconstruction(commit_data: dict[str, Any], commit_dir: Path) -> str:
+    params_info = commit_data.get("params") or {}
+    fw = params_info.get("framework") or commit_data.get("architecture")
+    if fw:
+        fw_lower = str(fw).lower()
+        if fw_lower in ("pytorch", "torch"):
+            return "pytorch"
+        if fw_lower in ("numpy", "tensorflow", "onnx"):
+            return "numpy"
+    raw_file = params_info.get("file")
+    if raw_file and Path(raw_file).suffix.lower() in (".pt", ".pth"):
+        return "pytorch"
+    if list(commit_dir.rglob("*.pt*")):
+        return "pytorch"
+    return "numpy"
+
+
+def reconstruct_verified_weights_to_file(
+    commit_data: dict[str, Any],
+    commit_dir: Path,
+    tmp_dir: Path,
+) -> tuple[Path, str]:
+    """Reconstruct commit weights from nearest CHECKPOINT, verify hashes, and write to ``tmp_dir``.
+
+    Shared by non-eval commands (``merge branch``, ``audit --reproduce``, ``bisect run``) and
+    ``flair eval`` so core commands never depend on ``eval_cmd.py``.
+    """
+    from .artifact_codec import select_upload_artifact
+    from .chain_hash import resolve_commit_artifact_hash
+    from .param_io import _save_numpy_params, _save_pytorch_params
+
+    lineage = _collect_lineage_for_reconstruction(str(commit_data["commitHash"]))
+    checkpoint_idx = None
+    for idx in range(len(lineage) - 1, -1, -1):
+        if lineage[idx][0].get("commitType") == "CHECKPOINT":
+            checkpoint_idx = idx
+            break
+    if checkpoint_idx is None:
+        raise ValueError("No ancestor CHECKPOINT commit found for parameter reconstruction.")
+
+    chain_entries: list[tuple[dict[str, Any], Path]] = []
+    for entry_data, entry_dir in lineage[checkpoint_idx:]:
+        selected = select_upload_artifact(entry_data, entry_dir)
+        if selected is None:
+            raise ValueError(f"Artifact missing for commit {str(entry_data.get('commitHash'))[:16]}...")
+        artifact_path, _ = selected
+        meta = dict(entry_data)
+        expected_hash = resolve_commit_artifact_hash(entry_data)
+        if expected_hash:
+            meta["paramHash"] = expected_hash
+        chain_entries.append((meta, artifact_path))
+
+    framework = _infer_framework_for_reconstruction(commit_data, commit_dir)
+    params = reconstruct_and_verify_chain(chain_entries, framework=framework)
+
+    if framework == "pytorch":
+        model_path = tmp_dir / "reconstructed_model.pt"
+        if not _save_pytorch_params(params, model_path):
+            raise RuntimeError("Failed to serialize reconstructed PyTorch weights.")
+    else:
+        model_path = tmp_dir / "reconstructed_model.npz"
+        if not _save_numpy_params(params, model_path):
+            raise RuntimeError("Failed to serialize reconstructed NumPy weights.")
+
+    return model_path, framework

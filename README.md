@@ -827,7 +827,7 @@ flair status
 Notes:
 - `Unfinished local commit` is `yes` when the latest local commit is missing params, message, or commit type.
 - `Unpushed commits` counts complete local commits that are not yet part of the remote branch head.
-- Also displays `Signed: ✓/✗` and `Evaluated: ✓/✗` indicators for the latest local commit.
+- Also displays `Signed: ✓/✗` for the latest local commit. `Evaluated: ✓/✗` is only shown when the repository actively uses `flair eval` (has registered evaluators, eval records on the commit, or `require_eval: true` in `.flair/policy.yaml`).
 
 ## Merge Commits
 
@@ -1149,7 +1149,9 @@ Prints the first failing commit and exact reason. Exits `0` on success and `1` o
 
 ---
 
-## Reproducible Evaluation (`flair eval`)
+## Reproducible Evaluation (`flair eval`, Optional)
+
+> **Optional by default:** `flair eval` (and its lightweight sandbox) is **not** required for normal Flair workflows and is **not** part of the core 4-step commit lifecycle (`add` → `params create` → `commit` → `push`). All core commands (`init`, `add`, `params create`, `metrics set`, `commit`, `push`, `pull`, `clone`, `branch`, `checkout`, `merge`, `revert`, `reset`, `diff`, `log`, `status`, `verify`, `keys`, `tag`, `review`) work completely without registering or running any evaluator. Enable `require_eval`, `require_independent_eval`, or `require_sandbox` in `.flair/policy.yaml` only when a repository explicitly wants to enforce them.
 
 `flair eval` computes metrics directly from reconstructed model weights and binds each result to a commit's `chainHash`, `reconstructedParamHash`, an immutable **Evaluator** script SHA-256, and a **Dataset Fingerprint**. Post-commit **Evaluation Records** are stored as immutable signed sidecars under `.flair/evals/results/<result-id>.json` — `commit.json` is never mutated.
 

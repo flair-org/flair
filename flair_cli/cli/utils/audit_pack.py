@@ -461,14 +461,22 @@ def build_audit_pack(
             }
         )
 
-    # Warn when no evaluated metrics exist (only self-reported metrics).
+    # Flag when no evaluated metrics exist (FAIL only if policy requires eval; WARN otherwise).
     if not eval_entries:
-        has_warning = True
-        checks.append({
-            "check": "evaluation_coverage",
-            "status": "WARN",
-            "reason": "no flair eval records in lineage (only self-reported metrics available)",
-        })
+        if bool(policy.get("require_eval")):
+            has_failure = True
+            checks.append({
+                "check": "evaluation_coverage",
+                "status": "FAIL",
+                "reason": "policy requires Evaluation Records (require_eval: true), but none exist in lineage",
+            })
+        else:
+            has_warning = True
+            checks.append({
+                "check": "evaluation_coverage",
+                "status": "WARN",
+                "reason": "no flair eval records in lineage (evaluation is optional; only self-reported metrics are present)",
+            })
 
     # Detect metric regressions across lineage per evaluator
     regressions: list[dict[str, Any]] = []

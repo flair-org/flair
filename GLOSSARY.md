@@ -75,7 +75,7 @@ The declared, versioned compression and encoding format describing how a paramet
 _Avoid_: Zip format, compression flag
 
 **4-Step Commit Lifecycle**:
-The atomic sequence (`add` → `params create` → `commit` → `push`) required to stage, record, attest, and publish model weights. Zero-Knowledge Proof generation is not part of the core lifecycle.
+The atomic sequence (`add` → `params create` → `commit` → `push`) required to stage, record, attest, and publish model weights. Neither Zero-Knowledge Proof generation nor `flair eval` evaluation is required as part of the core lifecycle.
 _Avoid_: 5-Step Commit Lifecycle, commit workflow, staging pipeline
 
 **Federated Merge**:

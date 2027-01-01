@@ -595,7 +595,7 @@ def merge_branch(
         if framework == "torch":
             framework = "pytorch"
 
-        from .eval_cmd import _reconstruct_verified_weights_to_file
+        from .utils.reconstruction import reconstruct_verified_weights_to_file as _reconstruct_verified_weights_to_file
         from .utils.param_io import _load_numpy_params, _load_pytorch_params
         import tempfile
 
@@ -732,7 +732,7 @@ def merge_branch(
 
         console.print(f"[green]✓ Branch-weighted merge checkpoint created:[/green] {commit_hash[:12]}...")
         console.print(f"  Weights: {weight_display}")
-        console.print("[yellow]Reminder: Run 'flair eval run' on the merged commit — compatibility does not guarantee accuracy.[/yellow]")
+        console.print("[dim]Tip (optional): Run 'flair eval run' on the merged commit to validate accuracy — compatibility does not guarantee accuracy.[/dim]")
 
     except typer.Exit:
         raise

@@ -1,8 +1,8 @@
 # Flair CLI Reconciled Design Spec: `eval`, `audit`, and Supporting Commands
 
-> **Status:** Accepted design (no code implemented yet).
+> **Status:** Accepted design (local-first CLI implemented; `flair eval` and sandboxing are strictly optional — not part of the core 4-step commit lifecycle `add` → `params create` → `commit` → `push`).
 > **Scope:** Local-first `flair_cli` implementation. Cross-repo FlairHub sync and server-side enforcement are follow-up contracts.
-> **Decisions:** See [ADR 0014](./adr/0014-immutable-chain-hash-local-signatures-and-signed-sidecars.md), [branch-weighted-merge.md](./branch-weighted-merge.md), and [GLOSSARY.md](../GLOSSARY.md).
+> **Decisions:** See [ADR 0014](./adr/0014-immutable-chain-hash-local-signatures-and-signed-sidecars.md), [ADR 0015](./adr/0015-lightweight-zero-docker-evaluator-sandbox.md), [branch-weighted-merge.md](./branch-weighted-merge.md), and [GLOSSARY.md](../GLOSSARY.md).
 
 ---
 

@@ -46,54 +46,12 @@ from .utils.eval_store import (
 from .utils.key_store import utc_now_iso
 from .utils.local_commits import _get_commit_by_hash, _get_flair_dir
 from .utils.param_io import _save_numpy_params, _save_pytorch_params
-from .utils.reconstruction import reconstruct_and_verify_chain
+from .utils.reconstruction import reconstruct_verified_weights_to_file as _reconstruct_verified_weights_to_file
 from .utils.sandbox import DEFAULT_TIMEOUT_SECONDS, SandboxUnavailableError, resolve_sandbox_plan
 from .verify import _collect_lineage, _infer_framework, _resolve_target_commit
 
 app = typer.Typer(help="Register, run, and verify reproducible model evaluations")
 console = Console()
-
-
-def _reconstruct_verified_weights_to_file(
-    commit_data: dict[str, Any],
-    commit_dir: Path,
-    tmp_dir: Path,
-) -> tuple[Path, str]:
-    """Reconstruct commit weights from nearest CHECKPOINT, verify hashes, and save to a temp file."""
-    lineage = _collect_lineage(str(commit_data["commitHash"]))
-    checkpoint_idx = None
-    for idx in range(len(lineage) - 1, -1, -1):
-        if lineage[idx][0].get("commitType") == "CHECKPOINT":
-            checkpoint_idx = idx
-            break
-    if checkpoint_idx is None:
-        raise ValueError("No ancestor CHECKPOINT commit found for parameter reconstruction.")
-
-    chain_entries: list[tuple[dict[str, Any], Path]] = []
-    for entry_data, entry_dir in lineage[checkpoint_idx:]:
-        selected = select_upload_artifact(entry_data, entry_dir)
-        if selected is None:
-            raise ValueError(f"Artifact missing for commit {str(entry_data.get('commitHash'))[:16]}...")
-        artifact_path, _ = selected
-        meta = dict(entry_data)
-        expected_hash = resolve_commit_artifact_hash(entry_data)
-        if expected_hash:
-            meta["paramHash"] = expected_hash
-        chain_entries.append((meta, artifact_path))
-
-    framework = _infer_framework(commit_data, commit_dir)
-    params = reconstruct_and_verify_chain(chain_entries, framework=framework)
-
-    if framework == "pytorch":
-        model_path = tmp_dir / "reconstructed_model.pt"
-        if not _save_pytorch_params(params, model_path):
-            raise RuntimeError("Failed to serialize reconstructed PyTorch weights.")
-    else:
-        model_path = tmp_dir / "reconstructed_model.npz"
-        if not _save_numpy_params(params, model_path):
-            raise RuntimeError("Failed to serialize reconstructed NumPy weights.")
-
-    return model_path, framework
 
 
 def _latest_metrics_for_commit_eval(

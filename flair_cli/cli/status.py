@@ -125,12 +125,21 @@ def status() -> None:
     console.print(f"Params: {mark(params_ok)}")
     console.print(f"Message: {mark(message_ok)}")
     if local_latest:
+        from .utils.chain_hash import load_policy
         from .utils.eval_store import load_all_eval_records
         has_sig = bool(local_commit_data.get("localSignature"))
         c_chain = local_commit_data.get("chainHash")
+        evals_dir = flair_dir / "evals"
+        has_registered_evals = evals_dir.exists() and any(evals_dir.glob("*.json"))
         has_eval = bool(c_chain and any(r.get("chainHash") == c_chain for r in load_all_eval_records(flair_dir)))
+        try:
+            require_eval = bool(load_policy(flair_dir).get("require_eval"))
+        except Exception:
+            require_eval = False
         console.print(f"Signed: {mark(has_sig)}")
-        console.print(f"Evaluated: {mark(has_eval)}")
+        # Only display Evaluated status when the repo actively uses flair eval (keeps it optional).
+        if has_eval or has_registered_evals or require_eval:
+            console.print(f"Evaluated: {mark(has_eval)}")
     console.print(f"Unpushed commits: {unpushed_count}")
 
     repo_cfg = None

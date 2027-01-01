@@ -20,7 +20,7 @@ from rich.console import Console
 from rich.table import Table
 from typer.core import TyperGroup
 
-from .eval_cmd import _reconstruct_verified_weights_to_file
+from .utils.reconstruction import reconstruct_verified_weights_to_file as _reconstruct_verified_weights_to_file
 from .utils.audit_log import read_audit_log, verify_audit_log
 from .utils.audit_pack import (
     VALID_FRAMEWORKS,

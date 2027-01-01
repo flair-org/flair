@@ -14,7 +14,7 @@ import typer
 from rich.console import Console
 
 from .audit_cmd import _resolve_ref_including_tags
-from .eval_cmd import _reconstruct_verified_weights_to_file
+from .utils.reconstruction import reconstruct_verified_weights_to_file as _reconstruct_verified_weights_to_file
 from .utils.data_fingerprint import compute_dataset_fingerprint
 from .utils.eval_store import (
     evaluate_gates,
